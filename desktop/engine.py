@@ -26,7 +26,6 @@ class MinerEngine(QThread):
     ready = Signal()
     notice = Signal(str)
     fatal = Signal(str)
-    login_phase = Signal(str)
     login_finished = Signal(bool, str)
     command_finished = Signal(str, bool, str)
     exported = Signal(str)
@@ -40,7 +39,8 @@ class MinerEngine(QThread):
         self.stopping = False
         self.login_task = None
         self.jobs = set()
-        self.active_login_browser = None
+        # Set by the window (GUI thread) before start(); runs in-app integrity pages.
+        self.integrity_runner: Any = None
         self.preferences = DesktopPreferences()
         self.connection: dict[str, Any] = {"phase": "starting", "message": "Starting the local miner…", "code": ""}
         self.recovering = False
@@ -61,6 +61,16 @@ class MinerEngine(QThread):
                 and self._session_connected()):
             self.connection_error = self.login_diagnostic = None
 
+    def install_in_app_issuer(self) -> None:
+        """Renew integrity in the in-app browser first; Chrome only if Twitch refuses it."""
+        if self.integrity_runner is None:
+            return
+        from desktop.webengine import InAppIssuer
+        from src.auth.server_renewal import FallbackIssuer
+
+        controller = self.client.session_controller
+        controller.issuer = FallbackIssuer([InAppIssuer(self.integrity_runner), controller.issuer])
+
     def _set_connection(self, phase, message, diagnostic=None, attempt=0):
         self.connection = {"phase": phase, "message": message, "attempt": attempt,
                            "code": diagnostic.code if diagnostic else "",
@@ -77,13 +87,6 @@ class MinerEngine(QThread):
             self._set_connection("verifying", "Verifying account and campaign access…")
         elif phase == "failed":
             self.connection_error = diagnostic
-
-    def _report_login(self, phase):
-        if phase in ("login", "chromium_login", "firefox_login"):
-            self._set_connection("signing_in", "Complete Twitch sign-in, then choose Finish sign-in.")
-        elif phase in ("capturing", "sending"):
-            self._set_connection("verifying", "Verifying the session and campaign access automatically…")
-        self.login_phase.emit(phase)
 
     def run(self):
         try:
@@ -115,6 +118,7 @@ class MinerEngine(QThread):
             # Use a normal owned browser for SDK verification, kept out of view.
             # Fresh proofs still pass the same account and campaign validation.
             cast(Any, self.client.session_controller.issuer.browser).background = True
+        self.install_in_app_issuer()
         self.client.gui = WebGUIManager(self.client)
         webapp.set_managers(self.client.gui, self.client)
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -261,10 +265,9 @@ class MinerEngine(QThread):
                     raise SessionError("BUSY")
                 if self.login_task and not self.login_task.done():
                     return
-                choice = (payload or {}).get("browser", "auto")
-                if choice not in ("auto", "chrome", "chromium", "firefox"):
-                    raise ValueError("Unknown sign-in browser")
-                self.login_task = asyncio.create_task(self._login(choice))
+                if not isinstance(payload, str) or not payload:
+                    raise ValueError("Sign-in needs the token from the in-app sign-in window")
+                self.login_task = asyncio.create_task(self._login(payload))
             elif name == "recover":
                 if self.recovering or self.login_task is not None and not self.login_task.done():
                     raise SessionError("BUSY")
@@ -278,12 +281,6 @@ class MinerEngine(QThread):
                     await asyncio.gather(self.login_task, return_exceptions=True)
                 else:
                     await self.client.cancel_helper()
-            elif name == "finish_login":
-                browser = self.active_login_browser
-                # Closing the sign-in window manually can advance the helper before
-                # Qt's queued Finish click reaches the engine.
-                if browser is not None:
-                    await browser.finish_login()
             elif name == "campaign_help":
                 self.command_finished.emit(name, True, explain_campaign(self.client, payload))
                 return
@@ -316,44 +313,30 @@ class MinerEngine(QThread):
             self.snapshot.emit(self._snapshot())
             self.command_finished.emit(name, True, "")
         except SessionError as error:
-            if name == "finish_login" and error.code == "HELPER_BROWSER":
-                guidance = "Close the Twitch sign-in window normally to continue. If it is unresponsive, cancel and try another browser."
-            else:
-                from src.auth.helper_errors import HelperDiagnostics
+            from src.auth.helper_errors import HelperDiagnostics
 
-                _, guidance = HelperDiagnostics.describe(error.code)
+            _, guidance = HelperDiagnostics.describe(error.code)
             self.command_finished.emit(name, False, f"{guidance} ({error.code})")
         except Exception:
             logging.getLogger("TwitchDrops.desktop").exception("Desktop command failed: %s", name)
             self.command_finished.emit(name, False, "The action could not finish. Please try again.")
 
-    async def _login(self, browser_choice="auto"):
+    async def _login(self, token: str):
+        """Install the session Twitch created in the in-app sign-in window.
+
+        The token takes the same path as every sign-in: account validation, a fresh
+        integrity proof, then atomic installation. It is never logged or stored here.
+        """
         from src.auth.helper_errors import HelperDiagnostics
-        from src.auth.login_helper import BrowserSelection, NativeLoginHelper
         from src.auth.session_bundle import SessionError
 
         success = False
-        admitted = False
-        close_admission = False
         self.connection_error = None
-        self._set_connection("signing_in", "Opening the sign-in browser…")
-        message = "Sign-in cancelled. You can reconnect whenever you are ready."
+        self._set_connection("verifying", "Verifying your account and campaign access…")
+        message = "Sign-in cancelled. You can sign in whenever you are ready."
         try:
             async with asyncio.timeout(self.LOGIN_TIMEOUT_SECONDS):
-                await self.client.enable_helper(lambda: not self.stopping)
-                admitted = True
-
-                def create_browser():
-                    browser = BrowserSelection.create(browser_choice)
-                    browser.background_capture = True
-                    return browser
-
-                helper = NativeLoginHelper(
-                    f"http://127.0.0.1:{self.port}", report=self._report_login,
-                    browser_factory=create_browser,
-                )
-                helper.browser_changed = lambda browser: setattr(self, "active_login_browser", browser)
-                await helper.run()
+                await self.client.accept_token(token, lambda: not self.stopping)
             success = True
             self.connection_error = None
             self._set_connection("loading", "Connected. Loading eligible campaigns…")
@@ -364,17 +347,12 @@ class MinerEngine(QThread):
             from src.auth.session_diagnostics import SessionDiagnostic
 
             self.connection_error = SessionDiagnostic(code="HELPER_LOGIN_TIMEOUT", stage="browser_login", reason="timeout")
-            message = "Sign-in timed out. You can retry, or select Firefox if Twitch's code page keeps spinning."
+            message = "Verifying your sign-in took too long. Please sign in again."
         except SessionError as error:
-            if ((not admitted and error.code == "HELPER_STATE"
-                    and (self.client._auth_state._logged_in.is_set()
-                         or self.client.session_controller.session.status()["state"] == "ready"))
-                    or (admitted and self._session_connected())):
-                # Restoring the saved session can win the race with a new login
-                # request, before or after admission. The validated session belongs
-                # to the existing flow, so the abandoned sign-in is not an error.
+            if error.code in ("BROWSER_STATE", "HELPER_STATE") and self._session_connected():
+                # Restoring the saved session can win the race with this sign-in. The
+                # validated session belongs to that flow, so this is not an error.
                 success = True
-                close_admission = admitted
                 message = "Twitch session restored. Checking your eligible campaigns…"
                 self._set_connection("loading", message)
             else:
@@ -387,15 +365,9 @@ class MinerEngine(QThread):
         except Exception:
             logging.getLogger("TwitchDrops.desktop").exception("Desktop login failed")
             self.connection_error = SessionError("HELPER_FAILED", stage="browser_login", reason="unexpected_exception").diagnostic
-            message = "Sign-in could not finish. Close its browser window and try again."
+            message = "Sign-in could not finish. Please try again."
         finally:
-            self.active_login_browser = None
             self.login_diagnostic = None if success else self.connection_error
-            if (not success or close_admission) and not self.stopping:
-                try:
-                    await asyncio.wait_for(self.client.cancel_helper(), timeout=10)
-                except Exception:
-                    logging.getLogger("TwitchDrops.desktop").warning("Sign-in admission cleanup did not finish")
             self.login_finished.emit(success, message)
 
     async def _recover(self):

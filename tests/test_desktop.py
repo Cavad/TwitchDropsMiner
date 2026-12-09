@@ -16,7 +16,7 @@ pytest.importorskip("PySide6")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, QObject, Signal
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication, QDialog, QPushButton
 
 from desktop.engine import MinerEngine
 from desktop.model import campaign_matches, desktop_home, normalize_games, progress_percent
@@ -77,8 +77,29 @@ def snapshot():
     }
 
 
+TOKEN = "a" * 30
+
+
+class FakeSignInDialog(QDialog):
+    """Stands in for the in-app Twitch page; tests decide how sign-in ends."""
+
+    opened = []
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.token = ""
+        type(self).opened.append(self)
+
+    def finish(self, token=TOKEN):
+        self.token = token
+        self.accept()
+
+
 @pytest.fixture
-def window(app):
+def window(app, monkeypatch):
+    # Never load real Twitch pages from window tests.
+    FakeSignInDialog.opened = []
+    monkeypatch.setattr("desktop.webengine.SignInDialog", FakeSignInDialog)
     engine = FakeEngine()
     widget = MainWindow(engine)
     engine.ready.emit()
@@ -123,20 +144,6 @@ def test_packaging_never_shadows_windows_icu_or_api_runtime(name):
     assert keep_binary("python312.dll")
 
 
-def test_login_controls_prevent_duplicate_start_and_recover_after_failure(window):
-    widget, engine = window
-    widget.connect_button.click()
-    widget.connect_button.click()
-    assert engine.commands == [("login", {"browser": "auto"})]
-    assert not widget.connect_button.isEnabled()
-    engine.login_phase.emit("login")
-    assert "Finish sign-in" in widget.login_hint.text()
-    engine.login_finished.emit(False, "Browser missing. Install Chrome.")
-    assert widget.connect_button.isEnabled()
-    assert not widget.login_busy
-    assert widget.banner_text.text() == "Browser missing. Install Chrome."
-    widget.connect_button.click()
-    assert len(engine.commands) == 2
 
 
 def test_successful_login_renders_actual_snapshot_and_changes_primary_action(window):
@@ -330,65 +337,8 @@ def test_startup_failure_disables_actions(window):
     assert widget.banner_text.text() == "Startup failed"
 
 
-@pytest.mark.asyncio
-async def test_native_login_uses_validated_helper_and_reports_success(monkeypatch, app):
-    from src.auth import login_helper
-
-    engine = MinerEngine()
-    engine.port = 12345
-    enabled = []
-
-    async def enable(authorized):
-        assert authorized()
-        enabled.append(True)
-
-    class Helper:
-        def __init__(self, destination, report, browser_factory):
-            assert destination == "http://127.0.0.1:12345"
-            self.report = report
-
-        async def run(self):
-            assert enabled
-            self.report("capturing")
-
-    engine.client = SimpleNamespace(enable_helper=enable)
-    monkeypatch.setattr(login_helper, "NativeLoginHelper", Helper)
-    outcomes = []
-    engine.login_finished.connect(lambda success, message: outcomes.append(success))
-    await engine._login()
-    assert outcomes == [True]
 
 
-@pytest.mark.asyncio
-async def test_cancelling_login_drains_helper_before_disabling_admission(monkeypatch, app):
-    from src.auth import login_helper
-
-    engine = MinerEngine()
-    entered = asyncio.Event()
-    cleaned = []
-
-    class Helper:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def run(self):
-            entered.set()
-            try:
-                await asyncio.Event().wait()
-            finally:
-                cleaned.append(True)
-
-    async def cancel():
-        assert cleaned
-
-    engine.client = SimpleNamespace(enable_helper=AsyncMock(), cancel_helper=cancel)
-    monkeypatch.setattr(login_helper, "NativeLoginHelper", Helper)
-    engine._snapshot = Mock(return_value={})
-    engine.login_task = asyncio.create_task(engine._login())
-    await entered.wait()
-    await engine._dispatch("cancel_login", None)
-    assert cleaned == [True]
-    assert engine.login_task.done()
 
 
 def test_native_layout_fits_supported_window_sizes(window, app):
@@ -408,9 +358,8 @@ def test_long_login_error_and_waiting_hint_do_not_overlap_controls(window, app):
     widget, engine = window
     widget.resize(1000, 720)
     widget.show()
-    widget.connect_button.click()
+    start_sign_in(widget, app)
     widget.show_notice("The temporary browser profile could not be deleted. " * 4, persistent=True)
-    engine.login_phase.emit("login")
     app.processEvents()
     copy_bottom = widget.hero_copy.mapTo(widget.centralWidget(), QPoint(0, widget.hero_copy.height())).y()
     button_top = widget.connect_button.mapTo(widget.centralWidget(), QPoint(0, 0)).y()
@@ -423,53 +372,10 @@ def test_long_login_error_and_waiting_hint_do_not_overlap_controls(window, app):
     assert widget.overview_scroll.widget().width() <= widget.overview_scroll.viewport().width(), overview_widths(widget)
 
 
-def test_new_login_clears_previous_error_and_cancel_is_not_reentrant(window):
-    widget, engine = window
-    widget.show_notice("Previous cleanup failed", persistent=True)
-    widget.connect_button.click()
-    assert widget.banner.isHidden()
-    widget.cancel_login.click()
-    widget.cancel_login.click()
-    assert sum(name == "cancel_login" for name, _ in engine.commands) == 1
-    assert not widget.connect_button.isEnabled()
-    assert not widget.cancel_login.isEnabled()
-    engine.login_finished.emit(False, "Sign-in cancelled")
-    assert widget.connect_button.isEnabled()
-    engine.login_phase.emit("login")
-    assert not widget.login_busy
-    assert widget.connect_button.text() == "Connect Twitch  →"
 
 
-def test_user_can_select_firefox_and_retry_after_failed_login(window):
-    widget, engine = window
-    widget.login_browser.setCurrentIndex(widget.login_browser.findData("firefox"))
-    widget.connect_button.click()
-    assert engine.commands[-1] == ("login", {"browser": "firefox"})
-    assert not widget.login_browser.isEnabled()
-    engine.login_finished.emit(False, "Sign-in did not complete")
-    assert widget.login_browser.isEnabled()
-    widget.connect_button.click()
-    assert engine.commands[-1] == ("login", {"browser": "firefox"})
 
 
-def test_finish_signin_starts_automatic_handoff_without_navigating_campaigns(window):
-    widget, engine = window
-    widget.connect_button.click()
-    engine.login_phase.emit("login")
-    assert not widget.finish_login.isHidden()
-    widget.finish_login.click()
-    widget.finish_login.click()
-    assert sum(name == "finish_login" for name, _ in engine.commands) == 1
-    assert not widget.finish_login.isEnabled()
-    engine.login_phase.emit("capturing")
-    assert widget.finish_login.isHidden()
-    assert "automatically" in widget.login_hint.text()
-    data = snapshot()
-    data.update(logged_in=True, campaigns=[{"game_name": "Example", "name": "Sample", "active": True, "drops": []}])
-    engine.snapshot.emit(data)
-    engine.login_finished.emit(True, "Connected")
-    assert widget.pages.currentIndex() == 0
-    assert widget.metrics[0].text() == "1"
 
 
 def test_progress_recovery_action_and_queue_keep_current_page(window):
@@ -556,7 +462,7 @@ async def test_saved_recovery_retries_then_refreshes_without_login_browser(app, 
     assert controller.renew_once.await_count == 2
     engine.client.request_inventory_refresh.assert_called_once()
     assert not engine.recovering and engine.connection_error is None
-    assert engine.connection["phase"] == "loading" and engine.active_login_browser is None
+    assert engine.connection["phase"] == "loading"
 
 
 @pytest.mark.asyncio
@@ -594,69 +500,10 @@ def test_cached_inventory_does_not_report_ready_during_refresh(app, monkeypatch,
     assert engine._snapshot()["connection"]["phase"] == expected
 
 
-@pytest.mark.asyncio
-async def test_finish_handoff_only_calls_active_owned_browser_and_does_not_authenticate(app):
-    engine = MinerEngine()
-    browser = SimpleNamespace(finish_login=AsyncMock())
-    engine.active_login_browser = browser
-    engine._snapshot = Mock(return_value={})
-    outcomes = []
-    engine.login_finished.connect(lambda *args: outcomes.append(args))
-    await engine._dispatch("finish_login", None)
-    browser.finish_login.assert_awaited_once()
-    assert not outcomes
 
 
-@pytest.mark.asyncio
-async def test_login_timeout_drains_browser_and_revokes_admission_before_ui_reset(monkeypatch, app):
-    from src.auth import login_helper
-
-    engine = MinerEngine()
-    engine.LOGIN_TIMEOUT_SECONDS = .02
-    events = []
-
-    class Helper:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def run(self):
-            try:
-                await asyncio.Event().wait()
-            finally:
-                events.append("browser-cleaned")
-
-    async def cancel():
-        events.append("admission-revoked")
-
-    engine.client = SimpleNamespace(enable_helper=AsyncMock(), cancel_helper=cancel)
-    monkeypatch.setattr(login_helper, "NativeLoginHelper", Helper)
-    engine.login_finished.connect(lambda success, message: events.append((success, message)))
-    await engine._login()
-    assert events[:2] == ["browser-cleaned", "admission-revoked"]
-    assert events[2][0] is False and "timed out" in events[2][1]
 
 
-@pytest.mark.asyncio
-async def test_native_helper_uses_selected_browser_without_skipping_session_flow(monkeypatch, app):
-    from src.auth import login_helper
-
-    engine = MinerEngine()
-    engine.client = SimpleNamespace(enable_helper=AsyncMock(), cancel_helper=AsyncMock())
-    select = Mock(return_value=SimpleNamespace())
-    monkeypatch.setattr(login_helper.BrowserSelection, "create", select)
-
-    class Helper:
-        def __init__(self, destination, report, browser_factory):
-            self.browser_factory = browser_factory
-
-        async def run(self):
-            assert self.browser_factory() is select.return_value
-
-    monkeypatch.setattr(login_helper, "NativeLoginHelper", Helper)
-    await engine._login("firefox")
-    select.assert_called_once_with("firefox")
-    engine.client.enable_helper.assert_awaited_once()
-    engine.client.cancel_helper.assert_not_awaited()
 
 
 def test_copy_connection_diagnostics_projects_safe_fields_only(window, app):
@@ -674,14 +521,6 @@ def test_copy_connection_diagnostics_projects_safe_fields_only(window, app):
     assert '"http_status": 503' in copied
 
 
-def test_late_finish_error_does_not_reopen_manual_login_controls(window):
-    widget, _ = window
-    widget.login_busy = True
-    widget._login_phase("capturing")
-    widget._command_finished("finish_login", False, "Previous window closed")
-    assert widget.login_stage == "capturing"
-    assert widget.banner.isHidden()
-    assert widget.finish_login.isHidden()
 
 
 
@@ -710,31 +549,6 @@ def test_activity_shows_overnight_recap_and_clears_private_campaigns_on_logout(w
     assert widget.recap_expired.toPlainText() == ""
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("connected", "saved_ready"), [(True, False), (False, True), (False, False)])
-async def test_helper_admission_race_only_succeeds_if_session_is_ready(app, connected, saved_ready):
-    from src.auth.session_bundle import SessionError
-
-    engine = MinerEngine()
-    engine.client = SimpleNamespace(
-        enable_helper=AsyncMock(side_effect=SessionError("HELPER_STATE")),
-        cancel_helper=AsyncMock(),
-        _auth_state=SimpleNamespace(_logged_in=SimpleNamespace(is_set=lambda: connected)),
-        session_controller=SimpleNamespace(session=SimpleNamespace(
-            status=lambda: {"state": "ready" if saved_ready else "logged_out"},
-        )),
-    )
-    outcomes = []
-    engine.login_finished.connect(lambda success, message: outcomes.append((success, message)))
-    await engine._login()
-    if connected or saved_ready:
-        assert outcomes[0][0] is True
-        assert engine.connection_error is None
-        engine.client.cancel_helper.assert_not_awaited()
-    else:
-        assert outcomes[0][0] is False
-        assert "SESSION_HELPER_STATE" in outcomes[0][1]
-        engine.client.cancel_helper.assert_awaited_once()
 
 
 def connected_client(state):
@@ -747,41 +561,6 @@ def connected_client(state):
     )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("connected", [True, False])
-async def test_admitted_sign_in_failure_is_not_an_error_once_saved_session_connects(app, monkeypatch, connected):
-    from src.auth.session_bundle import SessionError
-
-    state = {"connected": False}
-    engine = MinerEngine()
-    engine.port = 1
-    engine.client = connected_client(state)
-
-    async def admit(_authorized):
-        return None
-
-    class ExpiringHelper:
-        def __init__(self, *_args, **_kwargs):
-            pass
-
-        async def run(self):
-            # The saved session restores while the browser sign-in is still open.
-            state["connected"] = connected
-            raise SessionError("HELPER_EXPIRED", stage="helper_admission", reason="http_error")
-
-    engine.client.enable_helper = admit
-    outcomes = []
-    engine.login_finished.connect(lambda success, message: outcomes.append((success, message)))
-    monkeypatch.setattr("src.auth.login_helper.NativeLoginHelper", ExpiringHelper)
-    await engine._login()
-    assert outcomes[0][0] is connected
-    # The admission window is closed either way, so no helper can be admitted later.
-    engine.client.cancel_helper.assert_awaited_once()
-    if connected:
-        assert engine.connection_error is None and engine.login_diagnostic is None
-    else:
-        assert engine.connection_error.code == "HELPER_EXPIRED"
-        assert engine.login_diagnostic is engine.connection_error
 
 
 def test_failed_sign_in_diagnostic_clears_when_saved_session_connects_later(app):
@@ -804,26 +583,8 @@ def test_failed_sign_in_diagnostic_clears_when_saved_session_connects_later(app)
     assert engine.connection_error is renewal
 
 
-@pytest.mark.asyncio
-async def test_late_finish_without_owned_browser_is_successful_noop(app):
-    engine = MinerEngine()
-    engine._snapshot = Mock(return_value={})
-    outcomes = []
-    engine.command_finished.connect(lambda *args: outcomes.append(args))
-    await engine._dispatch("finish_login", None)
-    assert outcomes == [("finish_login", True, "")]
 
 
-def test_real_finish_failure_can_be_retried(window):
-    widget, engine = window
-    widget.login_busy = True
-    widget._login_phase("chromium_login")
-    widget.finish_login.click()
-    widget.finish_login.click()
-    assert engine.commands.count(("finish_login", None)) == 1
-    widget._command_finished("finish_login", False, "Browser did not close")
-    assert widget.finish_login.isEnabled()
-    assert widget.banner_text.text() == "Browser did not close"
 
 
 def test_recap_date_selection_survives_updates_and_clears_on_logout(window):
@@ -909,7 +670,6 @@ def test_buttons_keep_their_size_when_focused_and_connect_width_is_stable(window
     widget, _ = window
     widget.apply_theme(key)
     widget.show()
-    widget.finish_login.show()
     widget.cancel_login.show()
     for item in [widget.connect_button, widget.cancel_login, widget.navigation[0]]:
         item.setEnabled(True)
@@ -947,8 +707,7 @@ def test_overview_artwork_hides_whenever_it_would_overflow(window, app):
     widget, engine = window
     widget.resize(1000, 720)
     widget.show()
-    widget.connect_button.click()
-    engine.login_phase.emit("login")
+    start_sign_in(widget, app)
     # Reproduce the Windows case: artwork still visible after the window shrank.
     widget.overview_scroll.artwork.show()
     for _ in range(10):  # Let the deferred check and scroll-area relayout settle.
@@ -962,33 +721,22 @@ def test_overview_artwork_hides_whenever_it_would_overflow(window, app):
     assert widget.overview_scroll.widget().width() <= widget.overview_scroll.viewport().width(), overview_widths(widget)
 
 
-def test_sign_in_timer_shows_in_the_hint_and_keeps_the_button_text(window, app):
-    widget, engine = window
-    widget.connect_button.click()
-    engine.login_phase.emit("login")
-    widget.login_clock.restart()
-    widget._login_tick()
-    assert widget.connect_button.text() == "Waiting for Twitch…"
-    assert widget.login_hint.text().endswith("0:00 elapsed")
-    assert widget.login_hint.text().startswith("Sign in and complete Twitch verification")
 
 
 def test_sign_in_controls_fit_the_minimum_window_with_windows_button_widths(window, app):
-    """Windows' style measured Connect 312px, Finish sign-in 232px and Cancel ~132px wide."""
+    """Windows' style measured Connect 312px and Cancel ~132px wide."""
     widget, engine = window
     widget.resize(1000, 720)
     widget.show()
-    widget.connect_button.click()
-    engine.login_phase.emit("login")
+    start_sign_in(widget, app)
     widget.connect_button.setMinimumWidth(312)
-    widget.finish_login.setMinimumWidth(232)
     widget.cancel_login.setMinimumWidth(132)
     for _ in range(10):
         app.processEvents()
     assert widget.overview_scroll.widget().width() <= widget.overview_scroll.viewport().width(), overview_widths(widget)
-    assert widget.finish_login.isVisible() and widget.cancel_login.isVisible()
+    assert widget.cancel_login.isVisible()
     connect_bottom = widget.connect_button.mapTo(widget, widget.connect_button.rect().bottomLeft()).y()
-    assert widget.finish_login.mapTo(widget, widget.finish_login.rect().topLeft()).y() > connect_bottom
+    assert widget.cancel_login.mapTo(widget, widget.cancel_login.rect().topLeft()).y() > connect_bottom
 
 
 def test_quit_from_tray_ends_the_application_once_the_engine_stops(window, monkeypatch):
@@ -1141,3 +889,204 @@ def test_sidebar_buttons_take_focus_from_keyboard_only(window):
     widget.activateWindow()
     QApplication.processEvents()
     assert widget.focusWidget() not in widget.navigation
+
+
+def start_sign_in(widget, app, token=TOKEN):
+    """Open in-app sign-in (or use the one that opened by itself) and complete it."""
+    for _ in range(3):
+        app.processEvents()
+    if widget.signin_dialog is None:
+        widget.connect_button.click()
+    widget.signin_dialog.finish(token)
+    app.processEvents()
+
+
+def signed_out(**connection):
+    data = snapshot()
+    data["connection"] = {"phase": "signed_out", **connection}
+    return data
+
+
+def test_sign_in_happens_in_app_and_sends_only_the_token(window, app):
+    widget, engine = window
+    start_sign_in(widget, app)
+    assert engine.commands[-1] == ("login", TOKEN)
+    assert widget.signin_dialog is None and FakeSignInDialog.opened[-1].token == ""
+    assert widget.login_busy and not widget.connect_button.isEnabled()
+    assert widget.connect_button.text() == "Checking session…"
+    assert not widget.cancel_login.isHidden()
+    # No external browser choice or manual "Finish sign-in" step remain.
+    assert not hasattr(widget, "login_browser") and not hasattr(widget, "finish_login")
+    engine.login_finished.emit(True, "Twitch connected. Checking your eligible campaigns…")
+    assert not widget.login_busy and widget.cancel_login.isHidden()
+
+
+def test_sign_in_opens_by_itself_only_when_needed(window, app):
+    widget, engine = window
+    for _ in range(3):
+        app.processEvents()
+    # No session at startup: sign-in opens without the user asking.
+    assert len(FakeSignInDialog.opened) == 1 and widget.signin_dialog is not None
+    widget.signin_dialog.reject()
+    app.processEvents()
+    for phase, extra in (("recovering", {}), ("loading", {}), ("attention", {"can_recover": True})):
+        engine.snapshot.emit(signed_out(phase=phase, **extra))
+        app.processEvents()
+    # Restoring or recoverable sessions never prompt, and a dismissed prompt stays dismissed.
+    engine.snapshot.emit(signed_out())
+    engine.snapshot.emit(signed_out(phase="attention", can_recover=False))
+    app.processEvents()
+    assert len(FakeSignInDialog.opened) == 1
+    assert widget.connect_button.isEnabled() and widget.connect_button.text() == "Sign in to Twitch  →"
+    # Once connected and then losing the session again, it asks again.
+    connected = snapshot()
+    connected.update(logged_in=True, connection={"phase": "ready"})
+    engine.snapshot.emit(connected)
+    assert widget.connect_button.isHidden()
+    engine.snapshot.emit(signed_out(phase="attention", can_recover=False))
+    app.processEvents()
+    assert len(FakeSignInDialog.opened) == 2
+
+
+def test_failed_sign_in_waits_for_the_user_to_retry(window, app):
+    widget, engine = window
+    start_sign_in(widget, app)
+    engine.login_finished.emit(False, "Twitch rejected the session verification. (SESSION_CATALOG)")
+    assert widget.signin_declined and widget.connect_button.isEnabled()
+    assert "SESSION_CATALOG" in widget.banner_text.text()
+    engine.snapshot.emit(signed_out(phase="attention", can_recover=False))
+    app.processEvents()
+    assert len(FakeSignInDialog.opened) == 1  # Not reopened in a loop.
+    widget.connect_button.click()
+    assert len(FakeSignInDialog.opened) == 2
+
+
+def test_cancelling_verification_is_not_reentrant(window, app):
+    widget, engine = window
+    start_sign_in(widget, app)
+    widget.cancel_login.click()
+    widget.cancel_login.click()
+    assert engine.commands.count(("cancel_login", None)) == 1
+    assert widget.connect_button.text() == "Cancelling…"
+
+
+def test_sign_in_needed_while_in_the_tray_brings_the_window_back(window, app):
+    widget, engine = window
+    for _ in range(3):
+        app.processEvents()
+    widget.signin_dialog.reject()
+    app.processEvents()
+    widget.signin_declined = False
+    widget.hide()
+    widget.system_tray.restore = Mock()
+    engine.snapshot.emit(signed_out())
+    app.processEvents()
+    widget.system_tray.restore.assert_called_once()
+    assert widget.signin_dialog is not None
+
+
+def test_closing_ignores_a_sign_in_that_completes_late(window, app):
+    widget, engine = window
+    for _ in range(3):
+        app.processEvents()
+    widget.closing = True
+    widget.signin_dialog.finish()
+    app.processEvents()
+    assert ("login", TOKEN) not in engine.commands
+
+
+class FakeClient:
+    def __init__(self, result=None, connected=False):
+        self.accept_token = AsyncMock(side_effect=result)
+        self._auth_state = SimpleNamespace(_logged_in=SimpleNamespace(is_set=lambda: connected))
+        self.session_controller = SimpleNamespace(session=SimpleNamespace(
+            status=lambda: {"state": "ready" if connected else "logged_out"}))
+
+
+@pytest.mark.asyncio
+async def test_engine_sign_in_installs_the_token_through_the_shared_flow(app):
+    engine = MinerEngine()
+    engine.client = FakeClient()
+    outcomes = []
+    engine.login_finished.connect(lambda success, message: outcomes.append((success, message)))
+    await engine._login(TOKEN)
+    engine.client.accept_token.assert_awaited_once()
+    assert engine.client.accept_token.await_args.args[0] == TOKEN
+    assert outcomes[0][0] is True and engine.connection["phase"] == "loading"
+    assert engine.connection_error is None and engine.login_diagnostic is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connected", [True, False])
+async def test_engine_sign_in_racing_a_restored_session(app, connected):
+    from src.auth.session_bundle import SessionError
+
+    engine = MinerEngine()
+    engine.client = FakeClient(SessionError("BROWSER_STATE"), connected=connected)
+    outcomes = []
+    engine.login_finished.connect(lambda success, message: outcomes.append((success, message)))
+    await engine._login(TOKEN)
+    assert outcomes[0][0] is connected
+    if connected:
+        assert engine.connection_error is None and "restored" in outcomes[0][1]
+    else:
+        assert engine.login_diagnostic is engine.connection_error is not None
+        assert TOKEN not in outcomes[0][1]
+
+
+@pytest.mark.asyncio
+async def test_engine_sign_in_failure_and_timeout_report_without_the_token(app, monkeypatch):
+    from src.auth.session_bundle import SessionError
+
+    engine = MinerEngine()
+    engine.client = FakeClient(SessionError("CATALOG", reason="integrity"))
+    outcomes = []
+    engine.login_finished.connect(lambda success, message: outcomes.append((success, message)))
+    await engine._login(TOKEN)
+    assert outcomes[-1] == (False, outcomes[-1][1]) and "SESSION_CATALOG" in outcomes[-1][1]
+    assert engine.connection_error.code == "CATALOG"
+
+    async def hang(*_args):
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(MinerEngine, "LOGIN_TIMEOUT_SECONDS", 0.01)
+    engine.client.accept_token = hang
+    await engine._login(TOKEN)
+    assert outcomes[-1][0] is False and engine.connection_error.code == "HELPER_LOGIN_TIMEOUT"
+    assert all(TOKEN not in message for _ok, message in outcomes)
+
+
+@pytest.mark.asyncio
+async def test_engine_login_command_requires_a_token(app):
+    engine = MinerEngine()
+    engine.client = FakeClient()
+    engine._snapshot = Mock(return_value={})
+    outcomes = []
+    engine.command_finished.connect(lambda *args: outcomes.append(args))
+    await engine._dispatch("login", {"browser": "chrome"})
+    assert outcomes[-1][:2] == ("login", False)
+    engine.client.accept_token.assert_not_awaited()
+
+
+def test_engine_renews_in_app_first_with_chrome_as_fallback(app):
+    from desktop.webengine import InAppIssuer
+    from src.auth.server_renewal import FallbackIssuer
+
+    engine = MinerEngine()
+    chrome = object()
+    engine.client = SimpleNamespace(session_controller=SimpleNamespace(issuer=chrome))
+    engine.install_in_app_issuer()
+    assert engine.client.session_controller.issuer is chrome  # No runner: unchanged.
+    engine.integrity_runner = object()
+    engine.install_in_app_issuer()
+    issuer = engine.client.session_controller.issuer
+    assert isinstance(issuer, FallbackIssuer)
+    assert isinstance(issuer.issuers[0], InAppIssuer) and issuer.issuers[1] is chrome
+
+
+def test_window_gives_the_engine_its_in_app_integrity_runner(window):
+    from desktop.webengine import IntegrityRunner
+
+    widget, engine = window
+    assert isinstance(widget.integrity_runner, IntegrityRunner)
+    assert engine.integrity_runner is widget.integrity_runner

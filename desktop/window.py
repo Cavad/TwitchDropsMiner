@@ -9,7 +9,7 @@ from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QElapsedTimer, QEvent, QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -197,11 +198,15 @@ class MainWindow(QMainWindow):
         self.login_busy = False
         self.login_cancelling = False
         self.login_stage = ""
-        self.login_hint_base = ""
-        self.login_clock = QElapsedTimer()
-        self.login_timer = QTimer(self)
-        self.login_timer.setInterval(1000)
-        self.login_timer.timeout.connect(self._login_tick)
+        # In-app sign-in: opened only when there is no usable session (see _sign_in_if_needed).
+        self.signin_dialog = None
+        self.signin_declined = False
+        # Runs hidden in-app integrity pages for the engine; Qt WebEngine lives on this thread.
+        # Imported here: the sign-in module loads miner code, which must wait for startup.
+        from desktop.webengine import IntegrityRunner
+
+        self.integrity_runner = IntegrityRunner(self)
+        engine.integrity_runner = self.integrity_runner
         self.settings_dirty = False
         self.settings_saving = False
         self.settings_revision = 0
@@ -277,7 +282,6 @@ class MainWindow(QMainWindow):
         engine.snapshot.connect(self._update)
         engine.notice.connect(self.show_notice)
         engine.fatal.connect(self._fatal)
-        engine.login_phase.connect(self._login_phase)
         engine.login_finished.connect(self._login_finished)
         engine.command_finished.connect(self._command_finished)
         engine.exported.connect(self._write_export)
@@ -374,36 +378,21 @@ class MainWindow(QMainWindow):
         details.addWidget(self.hero_title)
         self.hero_copy = label("Connect Twitch to discover campaigns, follow your\ngame priorities, and claim eligible earned rewards.", "muted", True)
         details.addWidget(self.hero_copy)
-        browser_row = QHBoxLayout()
-        self.login_browser_label = label("Sign-in browser", "muted", True)
-        browser_row.addWidget(self.login_browser_label)
-        self.login_browser = QComboBox()
-        self.login_browser.setAccessibleName("Twitch sign-in browser")
-        self.login_browser.addItem("Automatic", "auto")
-        self.login_browser.addItem("Google Chrome", "chrome")
-        self.login_browser.addItem("Firefox", "firefox")
-        self.login_browser.addItem("Chromium", "chromium")
-        browser_row.addWidget(self.login_browser)
-        browser_row.addStretch()
-        details.addLayout(browser_row)
         actions = QHBoxLayout()
-        self.connect_button = button("Connect Twitch  →", self._connect_twitch, "primary", "connectTwitchButton")
+        self.connect_button = button("Sign in to Twitch  →", self._connect_twitch, "primary", "connectTwitchButton")
         self.connect_button.setEnabled(False)
         self.cancel_login = button("Cancel", self._cancel_login, name="cancelLoginButton")
         self.cancel_login.hide()
-        self.finish_login = button("Finish sign-in", self._finish_login, name="finishLoginButton")
-        self.finish_login.hide()
         actions.addWidget(self.connect_button)
         actions.addStretch()
         details.addLayout(actions)
-        # Sign-in controls get their own row: side by side with Connect they need more
-        # width than the minimum window has with Windows' wider button metrics.
+        # Cancel gets its own row: beside Connect it can need more width than the
+        # minimum window has with Windows' wider button metrics.
         login_actions = QHBoxLayout()
-        login_actions.addWidget(self.finish_login)
         login_actions.addWidget(self.cancel_login)
         login_actions.addStretch()
         details.addLayout(login_actions)
-        self.login_hint = label("Secure browser sign-in · Session stored on this PC", "muted", True)
+        self.login_hint = label("Sign in inside the app · Session stored on this PC", "muted", True)
         self.login_hint.setStyleSheet("font-size: 12px;")
         details.addWidget(self.login_hint)
         row.addLayout(details, 1)
@@ -908,14 +897,14 @@ class MainWindow(QMainWindow):
         self.logout_button.setEnabled(logged_in and not self.login_busy)
         self.pause_button.setText("▶  Resume mining" if data.get("pause", {}).get("paused") else "Ⅱ  Pause mining")
         if not self.login_busy:
-            self.login_browser.setVisible(not logged_in)
-            self.login_browser_label.setVisible(not logged_in)
+            # Sign-in controls appear only while they are needed.
+            self.connect_button.setVisible(not logged_in)
             self.hero_title.setText("You're connected." if logged_in else "Make every minute count.")
-            self.hero_copy.setText("Your miner is following your game priorities.\nKeep this app open while it tracks your rewards." if logged_in else "Connect Twitch to discover campaigns, follow your\ngame priorities, and claim eligible earned rewards.")
-            self.connect_button.setText("Twitch connected" if logged_in else "Connect Twitch  →")
+            self.hero_copy.setText("Your miner is following your game priorities.\nKeep this app open while it tracks your rewards." if logged_in else "Sign in to Twitch to discover campaigns, follow your\ngame priorities, and claim eligible earned rewards.")
+            self.connect_button.setText("Sign in to Twitch  →")
             self.connect_button.setEnabled(self.engine_ready and not self.closing and not logged_in)
             renewal_error = data.get("session", {}).get("renewal_error")
-            self.login_hint.setText(f"Session renewal needs attention ({renewal_error}). Use Retry saved session to recover without signing in again." if renewal_error else "Twitch connected · Session saved on this PC" if logged_in else "Secure browser sign-in · Session stored on this PC")
+            self.login_hint.setText(f"Session renewal needs attention ({renewal_error}). Use Retry saved session to recover without signing in again." if renewal_error else "Twitch connected · Session saved on this PC" if logged_in else "Sign in inside the app · Session stored on this PC")
         self.status_line.setText(data.get("status", "Ready") if logged_in else "Waiting for Twitch sign-in. Your miner is ready.")
         campaigns = data.get("campaigns", [])
         numbers = (sum(bool(c.get("active")) for c in campaigns), data.get("total_claimed", 0), len(data.get("channels", [])))
@@ -954,6 +943,7 @@ class MainWindow(QMainWindow):
             self.activity_text.setPlainText(lines)
             bar.setValue(bar.maximum() if at_bottom else position)
         self._load_settings(data.get("settings", {}))
+        self._sign_in_if_needed(data)
 
     def _render_history(self, history):
         signature = json.dumps(history, sort_keys=True)
@@ -1014,8 +1004,7 @@ class MainWindow(QMainWindow):
         return header
 
     # Every text the Connect button shows; its width fits the widest so it never jumps.
-    CONNECT_TEXTS = ("Connect Twitch  →", "Opening sign-in…", "Waiting for Twitch…",
-                     "Checking session…", "Finishing sign-in…", "Closing sign-in…", "Twitch connected")
+    CONNECT_TEXTS = ("Sign in to Twitch  →", "Signing in…", "Checking session…", "Cancelling…")
 
     def _fit_connect_button(self):
         self.connect_button.ensurePolished()
@@ -1300,88 +1289,76 @@ class MainWindow(QMainWindow):
         self._games_edited()
         self.show_notice(f"Added {name} to your Mining list.")
 
+    def _sign_in_if_needed(self, data):
+        """Open in-app sign-in by itself only when there is no usable Twitch session."""
+        # The same fallback _update renders when a snapshot has no connection details.
+        connection = data.get("connection") or {"phase": "ready" if data.get("logged_in") else "signed_out"}
+        phase = connection.get("phase")
+        if data.get("logged_in") or phase == "ready":
+            self.signin_declined = False  # Ask again the next time a session is lost.
+            return
+        needed = phase == "signed_out" or (phase == "attention" and not connection.get("can_recover", False))
+        if (needed and self.engine_ready and not self.closing and not self.login_busy
+                and self.signin_dialog is None and not self.signin_declined):
+            if self.isHidden():
+                self.system_tray.restore()  # From the tray: sign-in needs the user.
+            QTimer.singleShot(0, self._connect_twitch)
+
     def _connect_twitch(self):
-        if self.data.get("logged_in"):
+        if self.data.get("logged_in") or not self.engine_ready or self.login_busy or self.signin_dialog is not None:
             return
-        if not self.engine_ready or self.login_busy:
-            return
-        self.login_busy = True
-        self.login_cancelling = False
-        self.login_stage = "connecting"
-        self.login_clock.start()
-        self.login_timer.start()
         self.banner.hide()
         self.toast_timer.stop()
         self.overview_scroll.verticalScrollBar().setValue(0)
         self.connect_button.setEnabled(False)
-        self.connect_button.setText("Opening sign-in…")
-        self.cancel_login.show()
-        self.cancel_login.setEnabled(True)
-        self.cancel_login.setText("Cancel")
-        self.login_browser.setEnabled(False)
-        self.login_hint.setText("Opening a separate browser profile for Twitch sign-in…")
-        self.engine.submit("login", {"browser": self.login_browser.currentData()})
+        self.connect_button.setText("Signing in…")
+        self.login_hint.setText("Sign in with your Twitch account in the sign-in window. Captcha and two-step verification appear there too.")
+        from desktop.webengine import SignInDialog
 
-    def _finish_login(self):
-        if (not self.login_busy or self.login_cancelling
-                or self.login_stage not in ("login", "chromium_login", "firefox_login")):
+        dialog = SignInDialog(self)
+        dialog.finished.connect(lambda result, d=dialog: self._signin_closed(d, result))
+        self.signin_dialog = dialog
+        dialog.open()
+
+    def _signin_closed(self, dialog, result):
+        self.signin_dialog = None
+        token, dialog.token = dialog.token, ""  # Keep the token only as long as needed.
+        dialog.deleteLater()
+        if result == QDialog.DialogCode.Accepted and token and not self.closing:
+            self.login_busy = True
+            self.login_cancelling = False
+            self.login_stage = "verifying"
+            self.connect_button.setText("Checking session…")
+            self.cancel_login.show()
+            self.cancel_login.setEnabled(True)
+            self.cancel_login.setText("Cancel")
+            self.login_hint.setText("Verifying your account and loading campaigns…")
+            self.engine.submit("login", token)
             return
-        self.finish_login.setEnabled(False)
-        self.login_stage = "finishing"
-        self.connect_button.setText("Finishing sign-in…")
-        self.login_hint.setText("Closing your sign-in window normally. Verification and campaign loading continue automatically in the background.")
-        self.engine.submit("finish_login")
+        self.signin_declined = True  # Do not reopen by itself; the button stays available.
+        self.connect_button.setEnabled(self.engine_ready and not self.data.get("logged_in"))
+        self.connect_button.setText("Sign in to Twitch  →")
+        self.login_hint.setText("Sign-in cancelled. Select Sign in to Twitch when you're ready.")
 
     def _cancel_login(self):
         if not self.login_busy or self.login_cancelling:
             return
         self.login_cancelling = True
-        self.finish_login.hide()
         self.cancel_login.setEnabled(False)
-        self.cancel_login.setText("Closing…")
-        self.connect_button.setText("Closing sign-in…")
-        self.login_hint.setText("Closing the sign-in browser and releasing its temporary files…")
+        self.cancel_login.setText("Cancelling…")
+        self.connect_button.setText("Cancelling…")
+        self.login_hint.setText("Stopping sign-in verification…")
         self.engine.submit("cancel_login")
-
-    def _login_tick(self):
-        if self.login_busy and not self.login_cancelling and self.login_stage in ("login", "chromium_login", "firefox_login"):
-            seconds = max(0, self.login_clock.elapsed() // 1000)
-            # The timer lives in the wrapping hint, so the button keeps one short, steady text.
-            self.connect_button.setText("Waiting for Twitch…")
-            base = ("Complete Twitch sign-in, then select Finish sign-in here. Campaign data loads automatically. If verification keeps spinning, cancel and try another browser."
-                    if seconds >= 60 else self.login_hint_base)
-            self.login_hint.setText(f"{base}  ·  {seconds // 60}:{seconds % 60:02} elapsed")
-
-    def _login_phase(self, phase):
-        if not self.login_busy or self.login_cancelling:
-            return
-        self.login_stage = phase
-        messages = {
-            "connecting": "Preparing secure sign-in…",
-            "login": "Sign in and complete Twitch verification in the browser. Then select Finish sign-in here; campaign data loads automatically.",
-            "chromium_login": "Complete Twitch sign-in, then select Finish sign-in here. No campaign browsing is needed.",
-            "firefox_login": "Complete Twitch sign-in, then select Finish sign-in here. No campaign browsing is needed.",
-            "capturing": "Reading the signed-in session automatically in the background. No browsing is needed…",
-            "sending": "Verifying the account and loading campaign access automatically…",
-            "success": "Twitch connected. Loading your campaigns…",
-        }
-        self.login_hint_base = messages.get(phase, "Completing secure Twitch sign-in…")
-        self.login_hint.setText(self.login_hint_base)
-        manual = phase in ("login", "chromium_login", "firefox_login")
-        self.finish_login.setVisible(manual)
-        self.finish_login.setEnabled(manual)
-        self.connect_button.setText("Checking session…" if phase in ("capturing", "sending", "success") else "Waiting for Twitch…")
 
     def _login_finished(self, success, message):
         self.login_busy = False
         self.login_cancelling = False
         self.login_stage = ""
-        self.login_timer.stop()
-        self.login_browser.setEnabled(True)
         self.cancel_login.hide()
-        self.finish_login.hide()
+        if not success:
+            self.signin_declined = True  # A failed sign-in waits for the user to retry.
         self.connect_button.setEnabled(self.engine_ready and not success and not self.data.get("logged_in"))
-        self.connect_button.setText("Twitch connected" if success else "Connect Twitch  →")
+        self.connect_button.setText("Sign in to Twitch  →")
         self.login_hint.setText(message)
         self.show_notice(message, persistent=not success)
 
@@ -1421,14 +1398,7 @@ class MainWindow(QMainWindow):
         if not success:
             if name == "login":
                 self._login_finished(False, message)
-            elif name == "finish_login":
-                if (not self.login_busy or self.login_cancelling or self.data.get("logged_in")
-                        or self.login_stage not in ("finishing", "login", "chromium_login", "firefox_login")):
-                    return
-                self.login_stage = "login"
-                self.finish_login.setEnabled(True)
-                self.connect_button.setText("Waiting for Twitch…")
-                self.login_hint.setText(message)
+                return
             self.show_notice(message, persistent=True)
 
     def _toggle_pause(self):
