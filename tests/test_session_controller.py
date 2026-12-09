@@ -3,7 +3,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -352,6 +352,7 @@ async def test_headless_fallback_labels_only_issued_integrity_rejection(controll
     if stage == "renewal_validation":
         await control.accept(seed(), authorized=lambda: True)
     issuer.headless_fallback = headless
+    issuer.proof_rejected = Mock()
     rejected = catalog()
     rejected[1] = {"errors": [{"message": "failed integrity check"}], "data": None}
     posts = []
@@ -372,3 +373,6 @@ async def test_headless_fallback_labels_only_issued_integrity_rejection(controll
     assert (diagnostic.code, diagnostic.stage, diagnostic.operation) == ("CATALOG", stage, "Campaigns")
     expected = "headless_fallback" if headless and stage != "captured_validation" else "integrity"
     assert diagnostic.reason == expected
+    # A multi-browser issuer learns of every rejected issued proof (one per retry), so a
+    # retry can switch browsers; a rejected *captured* context is not the issuer's fault.
+    assert (issuer.proof_rejected.call_count > 0) == (stage != "captured_validation")

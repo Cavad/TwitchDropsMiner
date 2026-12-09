@@ -91,9 +91,14 @@ class SessionController:
         except SessionError as error:
             error.annotate(stage=stage)
             if (stage in ("issued_validation", "renewal_validation") and error.code == "CATALOG"
-                    and error.diagnostic.reason == "integrity" and getattr(self.issuer, "headless_fallback", False)):
-                # The rejected proof came from the headless fallback (no xvfb-run).
-                error.diagnostic = replace(error.diagnostic, reason="headless_fallback")
+                    and error.diagnostic.reason == "integrity"):
+                if getattr(self.issuer, "headless_fallback", False):
+                    # The rejected proof came from the headless fallback (no xvfb-run).
+                    error.diagnostic = replace(error.diagnostic, reason="headless_fallback")
+                # Let a multi-browser issuer stop using the browser Twitch rejected.
+                rejected = getattr(self.issuer, "proof_rejected", None)
+                if callable(rejected):
+                    rejected()
             logging.getLogger(__name__).warning("SESSION_DIAGNOSTIC %s", json.dumps(error.diagnostic.to_dict(), sort_keys=True))
             self._progress("failed", error.diagnostic)
             raise

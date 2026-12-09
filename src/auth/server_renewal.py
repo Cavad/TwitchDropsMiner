@@ -443,16 +443,31 @@ class SDKAcquisition:
             "awaitPromise": True, "returnByValue": True,
         }, timeout=self.timeout)
         acquired = result.get("result", {}).get("value")
-        if (result.get("exceptionDetails") or not isinstance(acquired, dict)
-                or acquired.get("failure") or acquired.get("status") != 200):
+        if result.get("exceptionDetails"):
+            raise SessionError("SDK_ISSUANCE")
+        data = self.proof(acquired)
+        observed = await exchange.proof
+        if (not isinstance(observed, dict) or data.get("token") != observed.get("token")
+                or data.get("expiration") != observed.get("expiration")):
+            raise SessionError("SDK_ISSUANCE")
+        result = await protocol.command("Network.getCookies", {"urls": [SDKCookie.URL]})
+        return self.complete(original, previous_cookie, user_agent, data, result.get("cookies"), initial=initial)
+
+    @staticmethod
+    def proof(acquired: Any) -> dict[str, Any]:
+        """Return the integrity response the SDK script resolved with, or refuse it."""
+        if (not isinstance(acquired, dict) or acquired.get("failure") or acquired.get("status") != 200):
             raise SessionError("SDK_ISSUANCE")
         data = acquired.get("data")
-        observed = await exchange.proof
-        if (not isinstance(data, dict) or not isinstance(observed, dict)
-                or data.get("token") != observed.get("token")
-                or data.get("expiration") != observed.get("expiration")
-                or type(data.get("expiration")) not in (int, float)):
+        if not isinstance(data, dict) or type(data.get("expiration")) not in (int, float):
             raise SessionError("SDK_ISSUANCE")
+        return data
+
+    def complete(
+        self, original: SessionBundle | SDKBootstrap, previous_cookie: SDKCookie | None,
+        user_agent: str, data: dict[str, Any], cookies: Any, *, initial: bool = False,
+    ) -> ServerSeed:
+        """Validate a fresh proof and SDK cookie into a seed; shared by every browser engine."""
         bundle = SessionBundle.from_dict({
             "version": 1, "captured_at": self.clock(), "expires_at": data["expiration"] / 1000,
             "user_agent": user_agent, "headers": {**original.headers, "client-integrity": data.get("token")},
@@ -463,8 +478,7 @@ class SDKAcquisition:
         if (bundle.headers["client-integrity"] == original.headers.get("client-integrity")
                 or bundle.expires_at <= minimum_expiry):
             raise SessionError("REPLAY")
-        result = await protocol.command("Network.getCookies", {"urls": [SDKCookie.URL]})
-        cookie = SDKCookie.from_browser(result.get("cookies"), now=self.clock())
+        cookie = SDKCookie.from_browser(cookies, now=self.clock())
         if cookie.expires_at <= max(previous_cookie.expires_at if previous_cookie and not initial else 0, bundle.expires_at):
             raise SessionError("SDK_COOKIE")
         return ServerSeed(bundle, cookie)
@@ -499,6 +513,62 @@ class SDKIssuer:
             return await SDKAcquisition(clock=self.clock, timeout=self.timeout, diagnostics=self.diagnostics).run(
                 protocol, context, initial=True,
             )
+
+
+class FallbackIssuer:
+    """Try integrity issuers in order, e.g. an in-app browser first and Chrome second.
+
+    An issuer whose attempt fails, or whose proof Twitch later rejects, is skipped for the
+    rest of the run so renewal does not keep paying for a path that does not work.
+    """
+
+    # Failures that say "this browser could not produce a proof", not "this account is wrong".
+    FALLBACK_CODES = frozenset({
+        "SDK_ISSUANCE", "SDK_TIMEOUT", "SDK_COOKIE", "SDK_PAGE", "BROWSER_PROTOCOL",
+        "BROWSER_START", "BROWSER_FAILED", "BROWSER_UNAVAILABLE", "HELPER_CHROMIUM_MISSING",
+    })
+
+    def __init__(self, issuers: list[Any]):
+        if not issuers:
+            raise ValueError("At least one issuer is required")
+        self.issuers = list(issuers)
+        self.disabled: set[int] = set()
+        self.last: int | None = None
+
+    @property
+    def headless_fallback(self) -> bool:
+        if self.last is None:
+            return False
+        return getattr(self.issuers[self.last], "headless_fallback", False)
+
+    def proof_rejected(self) -> None:
+        """Twitch refused the last issued proof: prefer the next issuer from now on."""
+        if self.last is not None and len(self.disabled) + 1 < len(self.issuers):
+            self.disabled.add(self.last)
+
+    async def _attempt(self, action: Callable[[Any], Any]) -> ServerSeed:
+        failure: SessionError | None = None
+        for index, issuer in enumerate(self.issuers):
+            if index in self.disabled:
+                continue
+            self.last = index
+            try:
+                return await action(issuer)
+            except SessionError as error:
+                if error.code not in self.FALLBACK_CODES:
+                    raise
+                failure = error
+                if index + 1 < len(self.issuers):
+                    logging.getLogger(__name__).warning(
+                        "Integrity issuer %d failed (%s); trying the next one", index, error.code)
+        assert failure is not None
+        raise failure
+
+    async def issue(self, seed: ServerSeed, *, initial: bool = False) -> ServerSeed:
+        return await self._attempt(lambda issuer: issuer.issue(seed, initial=initial))
+
+    async def bootstrap(self, token: str) -> ServerSeed:
+        return await self._attempt(lambda issuer: issuer.bootstrap(token))
 
 
 class ServerContextSource:
