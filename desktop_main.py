@@ -27,6 +27,22 @@ def stop_engine(engine, wait_ms: int = ENGINE_STOP_WAIT_MS) -> bool:
     return bool(engine.wait(wait_ms))
 
 
+def finish_process(result: int) -> int:
+    """End the packaged EXE as soon as its work is saved.
+
+    Qt WebEngine teardown during interpreter exit can stall (seen on hosted Windows
+    runners), which would leave a windowless process behind after Quit. Running from
+    source keeps normal interpreter shutdown.
+    """
+    if getattr(sys, "frozen", False):
+        logging.shutdown()
+        for stream in (sys.stdout, sys.stderr):
+            if stream is not None:
+                stream.flush()
+        os._exit(result)
+    return result
+
+
 def main() -> int:
     # Windowed PyInstaller builds have no standard streams.
     if sys.stdout is None:
@@ -37,15 +53,7 @@ def main() -> int:
     if (len(sys.argv) == 3 or len(sys.argv) == 4 and sys.argv[3] == "--ci") and sys.argv[1] == "--verify-build":
         from desktop.verify import run
 
-        result = run(sys.argv[2], interactive=len(sys.argv) == 3)
-        if getattr(sys, "frozen", False):
-            # The report is written and every check has finished; Qt WebEngine teardown
-            # at interpreter exit has stalled on hosted runners, so end the EXE now.
-            logging.shutdown()
-            sys.stdout.flush()
-            sys.stderr.flush()
-            os._exit(result)
-        return result
+        return finish_process(run(sys.argv[2], interactive=len(sys.argv) == 3))
 
     from PySide6.QtCore import QLockFile, QTimer
     from PySide6.QtWidgets import QApplication, QMessageBox
@@ -101,7 +109,7 @@ def main() -> int:
         logging.shutdown()
         os._exit(result or 1)
     lock.unlock()
-    return result
+    return finish_process(result)
 
 
 if __name__ == "__main__":

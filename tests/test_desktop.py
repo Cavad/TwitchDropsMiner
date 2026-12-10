@@ -73,6 +73,18 @@ def test_packaged_verification_ends_the_exe_once_the_report_is_written(monkeypat
     assert exits == [1]  # The check's own result, without waiting for Qt teardown.
 
 
+def test_finish_process_exits_only_the_packaged_exe(monkeypatch):
+    import desktop_main
+
+    exits = []
+    monkeypatch.setattr(desktop_main.os, "_exit", exits.append)
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    assert desktop_main.finish_process(0) == 0 and exits == []  # From source: normal exit.
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    desktop_main.finish_process(0)
+    assert exits == [0]  # The EXE ends at once, after its work is saved.
+
+
 @pytest.fixture(scope="module")
 def app():
     return QApplication.instance() or QApplication([])
