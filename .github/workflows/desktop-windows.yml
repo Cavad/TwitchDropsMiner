@@ -122,7 +122,15 @@ jobs:
             $env:PYTHONPATH = ''
             $env:PYTHONHOME = ''
             Remove-Item Env:VIRTUAL_ENV -ErrorAction SilentlyContinue
-            $process = Start-Process -FilePath $exe -ArgumentList @('--verify-build', ('"' + $report + '"'), '--ci') -WorkingDirectory $temporary -WindowStyle Hidden -Wait -PassThru
+            # Wait for the app itself: Start-Process -Wait also waits for every descendant.
+            $process = Start-Process -FilePath $exe -ArgumentList @('--verify-build', ('"' + $report + '"'), '--ci') -WorkingDirectory $temporary -WindowStyle Hidden -PassThru
+            if (-not $process.WaitForExit(180000)) { $process.Kill($true); throw 'Packaged smoke check did not exit' }
+            $leftover = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -in @('chrome.exe', 'QtWebEngineProcess.exe') -and $_.ParentProcessId -eq $process.Id })
+            foreach ($child in Get-CimInstance Win32_Process | Where-Object { $_.Name -in @('chrome.exe', 'QtWebEngineProcess.exe') -and $_.CommandLine -like '*tdm-*' }) { $leftover += $child }
+            foreach ($child in $leftover | Sort-Object ProcessId -Unique) {
+              Write-Host "::warning::Browser process left after the smoke check: $($child.Name) (pid $($child.ProcessId))"
+              Stop-Process -Id $child.ProcessId -Force -ErrorAction SilentlyContinue
+            }
             if ($process.ExitCode -ne 0) { throw "Packaged smoke check failed: $($process.ExitCode)" }
           } finally {
             $env:PATH = $previousPath
