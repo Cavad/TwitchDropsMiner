@@ -37,7 +37,15 @@ def main() -> int:
     if (len(sys.argv) == 3 or len(sys.argv) == 4 and sys.argv[3] == "--ci") and sys.argv[1] == "--verify-build":
         from desktop.verify import run
 
-        return run(sys.argv[2], interactive=len(sys.argv) == 3)
+        result = run(sys.argv[2], interactive=len(sys.argv) == 3)
+        if getattr(sys, "frozen", False):
+            # The report is written and every check has finished; Qt WebEngine teardown
+            # at interpreter exit has stalled on hosted runners, so end the EXE now.
+            logging.shutdown()
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(result)
+        return result
 
     from PySide6.QtCore import QLockFile, QTimer
     from PySide6.QtWidgets import QApplication, QMessageBox

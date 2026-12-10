@@ -60,6 +60,19 @@ def test_packaged_verification_cli_routes_without_launching_miner(monkeypatch, t
     run.assert_called_once_with(report, interactive=not ci)
 
 
+def test_packaged_verification_ends_the_exe_once_the_report_is_written(monkeypatch, tmp_path):
+    import desktop_main
+    from desktop import verify
+
+    monkeypatch.setattr(sys, "argv", ["desktop_main.py", "--verify-build", str(tmp_path / "r.json"), "--ci"])
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(verify, "run", Mock(return_value=1))
+    exits = []
+    monkeypatch.setattr(desktop_main.os, "_exit", exits.append)
+    desktop_main.main()
+    assert exits == [1]  # The check's own result, without waiting for Qt teardown.
+
+
 @pytest.fixture(scope="module")
 def app():
     return QApplication.instance() or QApplication([])
