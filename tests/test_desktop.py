@@ -94,14 +94,25 @@ def test_finish_process_terminates_the_windows_exe_without_dll_unload(monkeypatc
     import desktop_main
 
     terminated, exits = [], []
-    kernel32 = SimpleNamespace(GetCurrentProcess=lambda: "self",
-                               TerminateProcess=lambda handle, code: terminated.append((handle, code)))
-    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=kernel32), raising=False)
+
+    class Function:
+        def __init__(self, call):
+            self.call = call
+
+        def __call__(self, *args):
+            return self.call(*args)
+
+    kernel32 = SimpleNamespace(GetCurrentProcess=Function(lambda: "self"),
+                               TerminateProcess=Function(lambda handle, code: terminated.append((handle, code))))
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name, **kwargs: kernel32, raising=False)
     monkeypatch.setattr(desktop_main.os, "_exit", exits.append)
     monkeypatch.setattr(desktop_main.sys, "platform", "win32")
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     desktop_main.finish_process(3)
     assert terminated == [("self", 3)] and exits == [3]  # _exit only if terminate returned.
+    # The pseudo-handle must be typed as a full handle, not truncated to a C int.
+    assert kernel32.GetCurrentProcess.restype is ctypes.wintypes.HANDLE
+    assert kernel32.TerminateProcess.argtypes[0] is ctypes.wintypes.HANDLE
 
 
 @pytest.fixture(scope="module")

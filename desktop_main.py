@@ -43,8 +43,15 @@ def finish_process(result: int) -> int:
             # os._exit still runs ExitProcess, whose DLL-unload step can hang inside the
             # browser engine; TerminateProcess ends this process without that step.
             import ctypes
+            from ctypes import wintypes
 
-            kernel32 = ctypes.windll.kernel32
+            # A private handle with declared types: GetCurrentProcess() is the 64-bit
+            # pseudo-handle -1, which an untyped call truncates into an invalid handle.
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            kernel32.GetCurrentProcess.argtypes = ()
+            kernel32.TerminateProcess.restype = wintypes.BOOL
+            kernel32.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
             kernel32.TerminateProcess(kernel32.GetCurrentProcess(), result & 0xFFFFFFFF)
         os._exit(result)
     return result
