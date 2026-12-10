@@ -13,7 +13,7 @@ import pytest
 pytest.importorskip("PySide6.QtWebEngineWidgets")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from desktop.webengine import prepare_application  # noqa: E402
+from desktop.qt_setup import prepare_application  # noqa: E402
 
 
 prepare_application()
@@ -223,6 +223,8 @@ def twitch_cookie(name, value, *, domain=".twitch.tv", secure=True):
 
 def test_sign_in_dialog_accepts_once_twitch_sets_the_auth_cookie(app):
     dialog = SignInDialog(url="data:text/html,<p>Fake Twitch login</p>")
+    closed = []
+    dialog.finished.connect(lambda result: closed.append((result, dialog.token)))
     dialog.show()
     store = dialog.profile.cookieStore()
     # Unrelated, insecure or foreign-domain cookies do not count as signing in.
@@ -230,21 +232,23 @@ def test_sign_in_dialog_accepts_once_twitch_sets_the_auth_cookie(app):
     store.setCookie(twitch_cookie("auth-token", TOKEN, domain=".example.com"), QUrl("https://www.example.com/"))
     store.setCookie(twitch_cookie("auth-token", TOKEN, secure=False), QUrl("http://www.twitch.tv/"))
     wait(app, lambda: False, limit=1)
-    assert dialog.isVisible() and not dialog.token
+    assert dialog.isVisible() and not dialog.token and not closed
     store.setCookie(twitch_cookie("auth-token", TOKEN), QUrl("https://www.twitch.tv/"))
-    wait(app, lambda: not dialog.isVisible())
-    assert dialog.result() == dialog.DialogCode.Accepted
-    assert dialog.token == TOKEN
+    wait(app, lambda: bool(closed))
+    assert closed == [(SignInDialog.DialogCode.Accepted, TOKEN)]
 
 
-def test_sign_in_dialog_cancel_returns_no_token(app):
+def test_sign_in_dialog_cancel_returns_no_token_and_releases_everything(app):
     dialog = SignInDialog(url="data:text/html,<p>Fake Twitch login</p>")
     dialog.show()
     released = []
     dialog.page.destroyed.connect(lambda: released.append("page"))
     dialog.profile.destroyed.connect(lambda: released.append("profile"))
+    dialog.destroyed.connect(lambda: released.append("dialog"))
     dialog.reject()
     assert dialog.result() == dialog.DialogCode.Rejected and dialog.token == ""
-    wait(app, lambda: len(released) == 2, limit=5)
-    # The private profile (and its session cookies) is released, after its page.
-    assert released == ["page", "profile"]
+    del dialog  # Dropping the last reference must not delete it mid-teardown.
+    wait(app, lambda: "profile" in released, limit=5)
+    # Everything is released, and the private profile (with its cookies) after its page.
+    assert set(released) == {"dialog", "page", "profile"}
+    assert released.index("page") < released.index("profile")

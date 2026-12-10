@@ -18,14 +18,13 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from PySide6.QtCore import QCoreApplication, QDateTime, QObject, Qt, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QDateTime, QObject, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtNetwork import QNetworkCookie
 from PySide6.QtWebEngineCore import (
     QWebEnginePage,
@@ -38,18 +37,11 @@ from PySide6.QtWebEngineCore import (
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout
 
+from desktop.qt_setup import prepare_application  # noqa: F401 - re-exported for callers
 from src.auth.browser_session import BrowserSession
 from src.auth.server_renewal import SDKAcquisition, SDKBootstrap
 from src.auth.server_seed import SDKCookie, ServerSeed
 from src.auth.session_bundle import SessionBundle, SessionError
-
-
-def prepare_application() -> None:
-    """Call before QApplication exists: Qt WebEngine needs shared OpenGL contexts."""
-    QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
-    if sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid() == 0:
-        # Chromium refuses its sandbox as root (tests and containers only).
-        os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
 
 
 class InAppBrowser:
@@ -100,6 +92,25 @@ class InAppBrowser:
         result.setSameSitePolicy(QNetworkCookie.SameSite.None_)
         result.setExpirationDate(QDateTime.fromSecsSinceEpoch(int(cookie.expires_at)))
         return result
+
+
+class _Retained:
+    """Keep Python wrappers alive until Qt has destroyed their objects.
+
+    A parentless Qt WebEngine object whose wrapper is garbage-collected is deleted
+    on the spot, even mid-teardown, which crashes. Teardown here always goes through
+    deleteLater(), so the wrappers must outlive it.
+    """
+
+    objects: set[QObject] = set()
+
+    @classmethod
+    def until_destroyed(cls, *objects: QObject) -> None:
+        for item in objects:
+            if item in cls.objects:
+                continue
+            cls.objects.add(item)
+            item.destroyed.connect(lambda *_args, kept=item: cls.objects.discard(kept))
 
 
 class _CookieJar:
@@ -304,11 +315,11 @@ class _IntegrityRun(QObject):
         self._dispose()
 
     def _dispose(self) -> None:
-        # The page must go before its profile (Qt warns and can crash otherwise).
+        # Release the view, which owns the page; the profile goes only after the page
+        # (Qt warns and can crash otherwise). Never leave a view without its page.
         self.view.hide()
-        self.view.setPage(None)
         self.profile.setUrlRequestInterceptor(None)
-        self.page.deleteLater()
+        _Retained.until_destroyed(self.view, self.page, self.profile, self)
         self.page.destroyed.connect(self.profile.deleteLater)
         self.view.deleteLater()
         self.deleteLater()
@@ -414,11 +425,14 @@ class SignInDialog(QDialog):
         QTimer.singleShot(0, self.accept)
 
     def done(self, result: int) -> None:
-        # Release the page before its profile, whatever way the dialog closes. Deleting
-        # the page lets the view detach itself; detaching first makes the view build a
-        # replacement page on the default profile mid-teardown.
+        # Release the page before its profile, whatever way the dialog closes.
         if not self.released:
             self.released = True
+            # The dialog, its view and page go together at the next event-loop pass and
+            # the private profile (with Twitch's cookies) right after the page. Keeping
+            # the wrappers until then stops garbage collection deleting them mid-teardown.
+            _Retained.until_destroyed(self, self.view, self.page, self.profile)
             self.page.destroyed.connect(self.profile.deleteLater)
-            self.page.deleteLater()
+            self.view.hide()
+            self.deleteLater()
         super().done(result)

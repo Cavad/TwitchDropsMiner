@@ -51,6 +51,9 @@ def main() -> int:
     (home / "data").mkdir(exist_ok=True)
     (home / "logs").mkdir(exist_ok=True)
     os.environ["TDM_DATA_DIR"] = str(home / "data")
+    from desktop.qt_setup import prepare_application
+
+    prepare_application()  # Qt WebEngine (in-app sign-in) must be set up before QApplication.
     application = QApplication(sys.argv)
     application.setApplicationName("Twitch Drops Miner Desktop")
     application.setOrganizationName("TwitchDropsMinerDesktop")

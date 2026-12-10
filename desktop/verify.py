@@ -10,17 +10,60 @@ from pathlib import Path
 from typing import Any
 
 
+def in_app_browser_checks(report: dict[str, Any]) -> None:
+    """The bundled browser engine runs offline pages; no Twitch, account or network use."""
+    from PySide6.QtCore import QEventLoop, QTimer, QUrl
+    from PySide6.QtWebEngineCore import QWebEnginePage
+
+    from desktop.webengine import InAppBrowser, SignInDialog
+
+    def wait(signal, limit_ms=30000):
+        loop = QEventLoop()
+        values = []
+        signal.connect(lambda *args: (values.append(args), loop.quit()))
+        QTimer.singleShot(limit_ms, loop.quit)
+        loop.exec()
+        assert values, "In-app browser did not respond in time"
+        return values[0]
+
+    profile = InAppBrowser.private_profile(None, cache=False)
+    page = QWebEnginePage(profile)
+    loaded = page.loadFinished
+    page.setHtml("<!doctype html><html><body></body></html>", QUrl("https://www.twitch.tv/"))
+    assert wait(loaded)[0], "In-app browser could not load a page"
+    result = []
+    loop = QEventLoop()
+    page.runJavaScript("navigator.userAgent", 0, lambda value: (result.append(value), loop.quit()))
+    QTimer.singleShot(30000, loop.quit)
+    loop.exec()
+    assert result and "QtWebEngine" not in result[0] and "Chrome/" in result[0], "In-app browser identity"
+    page.deleteLater()
+    page.destroyed.connect(profile.deleteLater)
+    report["checks"].append("in_app_browser_page")
+
+    dialog = SignInDialog(url="data:text/html,<p>Verification</p>")
+    dialog.show()
+    assert wait(dialog.page.loadFinished)[0], "In-app sign-in window could not load"
+    dialog.reject()
+    assert not dialog.token
+    report["checks"].append("in_app_sign_in_window")
+
+
 def run(report_path: str, *, interactive: bool = True) -> int:
     if not interactive:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
 
+    from desktop.qt_setup import prepare_application
+
+    prepare_application()
+
     from desktop.engine import MinerEngine
     from desktop.window import MainWindow
 
     report: dict[str, Any] = {"frozen": bool(getattr(__import__("sys"), "frozen", False)),
-                              "browser_mode": "manual_handoff" if interactive else "protocol_only", "checks": []}
+                              "browser_mode": "in_app", "checks": []}
     target = Path(report_path).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     result = 1
@@ -28,68 +71,28 @@ def run(report_path: str, *, interactive: bool = True) -> int:
         os.environ["TDM_DESKTOP_HOME"] = directory
         os.environ["TDM_DATA_DIR"] = str(Path(directory) / "data")
         try:
-            from src.auth.login_helper import NativeChrome, NativeFirefox
+            import shutil
+
             from src.auth.server_renewal import OwnedChromium
-            from src.auth.session_bundle import SessionError
             from src.auth.session_controller import SessionController
 
-            async def browser_checks():
-                class BlankChrome(NativeChrome):
-                    LOGIN_URL = "about:blank"
-
-                chrome = BlankChrome()
-                chrome.background_capture = True
-                # Hosted runners have no interactive user desktop for WM_CLOSE.
-                # Exercise the same owned capture protocol and reject blank auth;
-                # the normal local check retains the complete manual handoff.
-                chrome._capturing = not interactive
-                async with chrome as browser:
-                    assert browser.process and browser.process.poll() is None
-                    profile = browser.profile
-                    if interactive:
-                        await browser.finish_login()
-                    try:
-                        await browser.wait_authenticated(timeout=60)
-                        raise AssertionError("Blank browser must not authenticate")
-                    except SessionError as error:
-                        assert error.code == "HELPER_LOGIN_MISSING", f"Chrome blank handoff: {error.code}"
-                    assert browser._capturing and browser._verified
-                assert profile is not None and not profile.exists()
-                report["checks"].append("native_browser_start_and_cleanup" if interactive else "native_browser_protocol_and_cleanup")
-                try:
-                    firefox = NativeFirefox.find_firefox()
-                except Exception:
-                    firefox = None
-                if firefox:
-                    class BlankFirefox(NativeFirefox):
-                        LOGIN_URL = "about:blank"
-
-                    firefox_browser = BlankFirefox(firefox)
-                    firefox_browser.background_capture = True
-                    firefox_browser._capturing = not interactive
-                    async with firefox_browser as browser:
-                        assert browser.process and browser.process.poll() is None
-                        firefox_profile = browser.profile
-                        if interactive:
-                            await browser.finish_login()
-                        try:
-                            await browser.wait_authenticated(timeout=60)
-                            raise AssertionError("Blank browser must not authenticate")
-                        except SessionError as error:
-                            assert error.code == "HELPER_FIREFOX_LOGIN", f"Firefox blank handoff: {error.code}"
-                        assert browser._capturing and browser._verified
-                    assert firefox_profile is not None and not firefox_profile.exists()
-                    report["checks"].append("firefox_browser_start_and_cleanup" if interactive else "firefox_browser_protocol_and_cleanup")
+            async def renewal_fallback_check():
                 async with (
-                    OwnedChromium(SessionController._browser_executable(), background=True).start() as targets,
+                    OwnedChromium(executable, background=True).start() as targets,
                     targets.target() as page,
                 ):
                     value = await page.command("Runtime.evaluate", {"expression": "1+1", "returnByValue": True})
                     assert value["result"]["value"] == 2
-                report["checks"].append("renewal_browser_protocol_and_cleanup")
 
-            asyncio.run(browser_checks())
+            # Chrome is only the renewal fallback now; check it when it is installed.
+            executable = SessionController._browser_executable()
+            if Path(executable).is_file() or shutil.which(executable):
+                asyncio.run(renewal_fallback_check())
+                report["checks"].append("renewal_fallback_browser_protocol_and_cleanup")
+            else:
+                report["checks"].append("renewal_fallback_browser_not_installed")
             application = QApplication.instance() or QApplication([])
+            in_app_browser_checks(report)
             engine = MinerEngine()
             window = MainWindow(engine)
             # Check native tray lifecycle using only this temporary verification window.

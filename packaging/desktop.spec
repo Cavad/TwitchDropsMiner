@@ -9,9 +9,11 @@ analysis = Analysis(
     pathex=[str(root)],
     binaries=[],
     datas=[(str(root / 'lang'), 'lang'), (str(root / 'web'), 'web'), (str(root / 'LICENSE'), '.'), (str(root / 'THIRD_PARTY_NOTICES.md'), '.')] + metadata,
-    hiddenimports=collect_submodules('src') + ['desktop.engine', 'desktop.window'],
+    hiddenimports=collect_submodules('src') + ['desktop.engine', 'desktop.window', 'desktop.webengine',
+                                               'PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets'],
     hookspath=[], hooksconfig={}, runtime_hooks=[],
-    excludes=['pytest', 'mypy', 'ruff', 'coverage', 'PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets', 'PySide6.QtQml', 'PySide6.QtQuick'],
+    # Qt WebEngine (and the QtQml/QtQuick it needs) powers in-app sign-in and renewal.
+    excludes=['pytest', 'mypy', 'ruff', 'coverage'],
     noarchive=False,
 )
 analysis.binaries = [entry for entry in analysis.binaries if keep_binary(entry[0])]

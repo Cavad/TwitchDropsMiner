@@ -61,7 +61,7 @@ jobs:
         shell: bash
         run: |
           source env/bin/activate
-          python -m ruff check src desktop desktop_main.py tests/test_desktop.py tests/test_desktop_features.py tests/test_desktop_themes.py tests/test_windows_browser.py tests/test_mining_health.py tests/test_overnight_recap.py tests/test_campaign_help.py
+          python -m ruff check src desktop desktop_main.py tests/test_desktop.py tests/test_desktop_features.py tests/test_desktop_themes.py tests/test_desktop_webengine.py tests/test_fallback_issuer.py tests/test_windows_browser.py tests/test_mining_health.py tests/test_overnight_recap.py tests/test_campaign_help.py
           python -m pytest -q --junitxml=core-tests.xml
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -99,7 +99,7 @@ jobs:
       - name: Test native UI, session recovery and Windows browser ownership
         run: |
           . ./env/Scripts/Activate.ps1
-          python -m pytest tests/test_desktop.py tests/test_desktop_features.py tests/test_desktop_themes.py tests/test_windows_browser.py tests/test_mining_health.py tests/test_overnight_recap.py tests/test_campaign_help.py tests/test_session_controller.py tests/test_server_renewal.py tests/test_renewal_profile_cleanup.py tests/test_helper_diagnostics.py tests/test_priority_fallback.py tests/test_reward_priority.py tests/test_wanted_queue_order.py -q --junitxml=desktop-tests.xml
+          python -m pytest tests/test_desktop.py tests/test_desktop_features.py tests/test_desktop_themes.py tests/test_desktop_webengine.py tests/test_fallback_issuer.py tests/test_windows_browser.py tests/test_mining_health.py tests/test_overnight_recap.py tests/test_campaign_help.py tests/test_session_controller.py tests/test_server_renewal.py tests/test_renewal_profile_cleanup.py tests/test_helper_diagnostics.py tests/test_priority_fallback.py tests/test_reward_priority.py tests/test_wanted_queue_order.py -q --junitxml=desktop-tests.xml
           if ($LASTEXITCODE -ne 0) { throw 'Native desktop tests failed' }
       - name: Build portable desktop EXE
         run: |
@@ -134,7 +134,10 @@ jobs:
             }
           }
           $result = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
-          if (-not $result.success -or -not $result.frozen -or $result.browser_mode -ne 'protocol_only') { throw 'Smoke check did not verify the frozen executable' }
+          if (-not $result.success -or -not $result.frozen -or $result.browser_mode -ne 'in_app') { throw 'Smoke check did not verify the frozen executable' }
+          foreach ($check in @('in_app_browser_page', 'in_app_sign_in_window')) {
+            if ($result.checks -notcontains $check) { throw "Smoke check missing $check" }
+          }
       - name: Package EXE, guide, license and build provenance
         run: |
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
