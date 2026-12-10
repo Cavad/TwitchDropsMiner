@@ -68,7 +68,10 @@ def run(report_path: str, *, interactive: bool = True) -> int:
     target = Path(report_path).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     result = 1
-    with tempfile.TemporaryDirectory(prefix="tdm-desktop-verification-") as directory:
+    # Not TemporaryDirectory: its cleanup can spin on Windows while a file is still in
+    # use, after the report is written. Removal here is best effort and never blocks.
+    directory = tempfile.mkdtemp(prefix="tdm-desktop-verification-")
+    try:
         os.environ["TDM_DESKTOP_HOME"] = directory
         os.environ["TDM_DATA_DIR"] = str(Path(directory) / "data")
         try:
@@ -185,4 +188,8 @@ def run(report_path: str, *, interactive: bool = True) -> int:
         finally:
             report["success"] = result == 0
             target.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    finally:
+        import shutil
+
+        shutil.rmtree(directory, ignore_errors=True)
     return result

@@ -124,7 +124,13 @@ jobs:
             Remove-Item Env:VIRTUAL_ENV -ErrorAction SilentlyContinue
             # Wait for the app itself: Start-Process -Wait also waits for every descendant.
             $process = Start-Process -FilePath $exe -ArgumentList @('--verify-build', ('"' + $report + '"'), '--ci') -WorkingDirectory $temporary -WindowStyle Hidden -PassThru
-            if (-not $process.WaitForExit(180000)) { $process.Kill($true); throw 'Packaged smoke check did not exit' }
+            if (-not $process.WaitForExit(180000)) {
+              # Show what is still running before stopping it, to diagnose the stall.
+              Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -eq $process.Id -or $_.ParentProcessId -eq $process.Id -or $_.Name -in @('chrome.exe', 'QtWebEngineProcess.exe') } |
+                ForEach-Object { Write-Host "Still running: $($_.Name) pid $($_.ProcessId) parent $($_.ParentProcessId)" }
+              $process.Kill($true)
+              throw 'Packaged smoke check did not exit'
+            }
             $leftover = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -in @('chrome.exe', 'QtWebEngineProcess.exe') -and $_.ParentProcessId -eq $process.Id })
             foreach ($child in Get-CimInstance Win32_Process | Where-Object { $_.Name -in @('chrome.exe', 'QtWebEngineProcess.exe') -and $_.CommandLine -like '*tdm-*' }) { $leftover += $child }
             foreach ($child in $leftover | Sort-Object ProcessId -Unique) {
