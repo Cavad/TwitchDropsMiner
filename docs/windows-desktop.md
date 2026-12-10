@@ -8,12 +8,24 @@ Close any older miner instance first. Python and Docker are not needed to run it
 
 ## Connect Twitch
 
-1. Choose a sign-in browser and select **Connect Twitch**. Use Firefox if the Twitch
-   verification screen does not finish in Chrome.
-2. Complete Twitch authentication yourself in the separate browser window.
-3. Select **Finish sign-in**, or close that sign-in window. The app automatically
-   captures and verifies the session, then retrieves eligible campaigns. You do not
-   need to visit the Twitch campaign page.
+The app signs in to Twitch inside its own window; no external browser is needed.
+
+1. When there is no usable saved session, the app opens a **Sign in to Twitch** window
+   by itself. Otherwise it reuses and renews the saved session without asking.
+2. Sign in to Twitch in that window. Twitch verification steps, including captchas
+   and emailed codes, appear in the same window.
+3. The window closes by itself once Twitch signs you in. The app then verifies the
+   session and retrieves eligible campaigns. You do not need to visit the Twitch
+   campaign page.
+
+If you cancel the window, the app does not reopen it on its own; select
+**Sign in to Twitch** on the Overview when you are ready. The sign-in window uses a
+private, memory-only browser profile that is discarded when it closes. The app keeps
+only the resulting session in its data folder; it never saves your password.
+
+The app renews the session in the background with a hidden in-app page. If Twitch
+rejects that renewal and Google Chrome or Chromium is installed, the app falls back to
+an owned Chrome instance automatically. Chrome is optional.
 
 The Overview shows sign-in, verification, campaign loading, and ready states.
 Transient issuance or campaign-integrity/service failures get up to three fresh
@@ -85,10 +97,12 @@ logos, characters or art.
   default. Existing history does not produce a burst of old notifications. Repeated
   snapshots of the same claim or session failure are deduplicated. Windows notification
   settings may suppress display.
-- **Launch when I sign into Windows** is off by default and available in the EXE.
-  Enabling it registers this executable for the current Windows user and launches it
-  in the tray at sign-in. Save it in a permanent folder before enabling this option.
-  Disable the option before moving or deleting the executable.
+- **Launch with PC** is off by default and available in the EXE. Enabling it registers
+  this executable for the current Windows user and starts it in the tray when you sign
+  into Windows. While enabled, each launch re-registers the running executable if the
+  startup entry is missing or points to an old location, so moving the folder and
+  opening the app once keeps it working. Disable the option before deleting the
+  executable.
 - Select **Save desktop options** to apply these options. Reward preferences and the
   refresh interval use the separate **Save changes** action; the Mining list saves on
   its own. Unsaved drafts are retained while hidden in the tray.
@@ -99,16 +113,12 @@ Settings, history and session files remain under
 `%LOCALAPPDATA%\TwitchDropsMinerDesktop\data`. Desktop preferences live in the parent
 folder; logs live in its `logs` folder. Keep session files private.
 
-The packaged smoke check uses temporary data and blank browser profiles. The local
-interactive check covers browser handoff and native tray hide/restore. On hosted
-GitHub runners, which have no interactive user desktop, `--verify-build report.json
---ci` checks owned blank-browser protocols and cleanup without trying to close a
-manual sign-in window. Both modes check local settings, engine startup and shutdown.
-The report identifies the browser mode. Neither mode authenticates to Twitch or
-verifies live drop accrual. Native unit tests also cover Finish sign-in ownership.
-Additional local blank-profile Firefox manual-handoff checks have encountered
-browser-start and timeout failures. A passing hosted protocol check does not
-establish that this interactive path is reliable on every Windows computer.
+The packaged smoke check uses temporary data. It loads an offline page in the in-app
+browser at the Twitch origin, opens and closes the sign-in window, and checks local
+settings, engine startup and shutdown. When Chrome is installed it also checks the
+owned-Chrome renewal fallback's protocol and cleanup. The report identifies the browser
+mode (`in_app`). Neither mode authenticates to Twitch or verifies live drop accrual;
+a real account is needed to confirm that Twitch accepts the in-app sign-in and renewal.
 The executable is not code signed.
 
 ## Build on GitHub

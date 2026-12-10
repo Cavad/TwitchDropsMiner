@@ -52,7 +52,10 @@ class InAppBrowser:
     @staticmethod
     def user_agent() -> str:
         # Qt adds "QtWebEngine/x.y" to Chromium's user agent; present the engine it is.
-        major = qWebEngineChromiumVersion().split(".", 1)[0]
+        version: object = qWebEngineChromiumVersion()  # str at runtime; stubs say bytes.
+        if isinstance(version, (bytes, bytearray, memoryview)):
+            version = bytes(version).decode("ascii", "replace")
+        major = str(version).split(".", 1)[0]
         if sys.platform == "win32":
             system = "Windows NT 10.0; Win64; x64"
         elif sys.platform == "darwin":
@@ -318,7 +321,7 @@ class _IntegrityRun(QObject):
         # Release the view, which owns the page; the profile goes only after the page
         # (Qt warns and can crash otherwise). Never leave a view without its page.
         self.view.hide()
-        self.profile.setUrlRequestInterceptor(None)
+        self.profile.setUrlRequestInterceptor(None)  # type: ignore[arg-type]
         _Retained.until_destroyed(self.view, self.page, self.profile, self)
         self.page.destroyed.connect(self.profile.deleteLater)
         self.view.deleteLater()

@@ -14,8 +14,9 @@ attribution and the MIT license are preserved, and desktop support belongs to th
    [latest release](https://github.com/Cavad/TwitchDropsMiner/releases/latest).
 2. Extract it to a permanent folder and run **Twitch Drops Miner.exe**. Python and
    Docker are not needed.
-3. Select **Connect Twitch** and sign in through your own browser. Chrome, Chromium or
-   Firefox works for sign-in; Chrome or Chromium is needed to keep the session renewed.
+3. Sign in to Twitch in the window the app opens. Sign-in, including any Twitch
+   verification or captcha, happens inside the app; no other browser is needed. The
+   window appears only when there is no usable saved session.
 4. Add your games in **Settings → Mining list**. Changes save immediately.
 
 To update, choose **Quit and stop mining** in the tray, then extract and run the new

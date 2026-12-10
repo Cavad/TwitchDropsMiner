@@ -501,15 +501,23 @@ progress to an ignored drop while the miner intentionally targets another reward
 
 ### Authentication and integrated browser login
 
-- The local Windows desktop edition can opt into background native capture after a
-  manual sign-in profile is normally closed and its capture process is verified.
-  **Finish sign-in** sends WM_CLOSE only to live owned windows: freeze the manual
-  process identity and reject capture replacements. Firefox keeps its validated
-  launcher-child/executable ownership checks. Hidden SDK issuance is desktop-only
-  and uses a normal Windows browser; default source/platform modes stay unchanged.
-  Drain window workers through repeated cancellation before terminating the browser.
-  Preserve fresh issuance, identity/catalog validation and atomic installation; an
-  issued-proof rejection must not be reported as a successful connection.
+- The Windows desktop edition signs in inside the app (`desktop/webengine.py`).
+  `SignInDialog` opens twitch.tv/login in an off-the-record, memory-only
+  `QWebEngineProfile`; captchas and verification stay in that window. It accepts only
+  a non-empty, Secure `auth-token` cookie on twitch.tv/www.twitch.tv and passes the
+  token straight to `Twitch.accept_token()`; never log, persist or snapshot it. The
+  window opens automatically only for `signed_out` or unrecoverable `attention`, never
+  while connected, and not again after the user cancels or a sign-in fails until they
+  ask. `InAppIssuer` runs the SDK integrity script on a hidden page at the Twitch
+  origin (GUI thread, settled across threads with `call_soon_threadsafe`) and reuses
+  `SDKAcquisition.proof()/complete()`; `FallbackIssuer` falls back to the owned-Chrome
+  issuer only on browser/SDK failure codes, and `proof_rejected()` disables the last
+  issuer used, never the final one. Keep fresh issuance, identity/catalog validation,
+  atomic installation and the rule that a rejected issued proof is not a connection.
+  Call `desktop.qt_setup.prepare_application()` before `QApplication` and before
+  importing miner modules (storage paths). Parentless WebEngine objects must outlive
+  their deletion (`_Retained`); delete a profile only after its page. Tests use local
+  fake SDK/integrity servers and data: URLs; never load real Twitch in tests.
 
 - The temporary interactive Chromium profile disables password saving before startup.
   Its bundled completion extension observes only Twitch login-cookie presence, closes
