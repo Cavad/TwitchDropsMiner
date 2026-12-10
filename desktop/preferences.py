@@ -27,16 +27,46 @@ class StartupRegistration:
 
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, cls.KEY, 0, winreg.KEY_SET_VALUE) as key:
             if enabled:
-                path = (executable or Path(sys.executable)).resolve()
-                if not path.is_file() or '"' in str(path):
-                    raise OSError("Executable is unavailable")
-                command = f'"{path}" --start-in-tray'
-                if len(command) > 260:
-                    raise OSError("Executable path is too long for Windows startup")
-                winreg.SetValueEx(key, cls.NAME, 0, winreg.REG_SZ, command)
+                winreg.SetValueEx(key, cls.NAME, 0, winreg.REG_SZ, cls.command(executable))
             else:
                 with suppress(FileNotFoundError):
                     winreg.DeleteValue(key, cls.NAME)
+
+    @staticmethod
+    def command(executable: Path | None = None) -> str:
+        path = (executable or Path(sys.executable)).resolve()
+        if not path.is_file() or '"' in str(path):
+            raise OSError("Executable is unavailable")
+        command = f'"{path}" --start-in-tray'
+        if len(command) > 260:
+            raise OSError("Executable path is too long for Windows startup")
+        return command
+
+    @classmethod
+    def registered(cls) -> str | None:
+        import winreg
+
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, cls.KEY, 0, winreg.KEY_QUERY_VALUE) as key:
+                value, _kind = winreg.QueryValueEx(key, cls.NAME)
+        except FileNotFoundError:
+            return None
+        return value if isinstance(value, str) else None
+
+    @classmethod
+    def repair(cls, enabled: bool, executable: Path | None = None) -> bool:
+        """Point an enabled startup entry at this executable; return True if it changed.
+
+        Users often extract a new version into another folder, which would leave the
+        entry pointing at an old or missing EXE and silently stop launch with the PC.
+        """
+        if not enabled or sys.platform != "win32" or not getattr(sys, "frozen", False):
+            return False
+        command = cls.command(executable)
+        if cls.registered() == command:
+            return False
+        cls.configure(True, executable)
+        return True
 
 
 class DesktopPreferences:

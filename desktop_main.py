@@ -44,6 +44,7 @@ def main() -> int:
 
     from desktop.engine import MinerEngine
     from desktop.model import desktop_home
+    from desktop.preferences import StartupRegistration
     from desktop.window import MainWindow, application_icon
 
     home = desktop_home()
@@ -70,6 +71,11 @@ def main() -> int:
     engine = MinerEngine()
     window = MainWindow(engine)
     install_lifecycle(application, window)
+    try:
+        # Launch with PC keeps working after the EXE is moved or updated in a new folder.
+        StartupRegistration.repair(window.preferences.values["start_at_login"])
+    except OSError:
+        logging.getLogger("TwitchDrops.desktop").warning("Could not update the launch-with-PC entry")
     window.show()
     if "--start-in-tray" in sys.argv:
         QTimer.singleShot(0, window._hide_to_tray)

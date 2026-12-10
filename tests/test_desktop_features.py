@@ -204,3 +204,68 @@ async def test_engine_mining_list_command_accepts_only_its_fields():
     await engine._dispatch("games", {})
     assert update.call_count == 1
     assert [success for _name, success, _message in outcomes] == [True, False, False]
+
+
+class FakeRegistry:
+    """Minimal winreg stand-in for the per-user Run key."""
+
+    HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_QUERY_VALUE, REG_SZ = object(), 2, 1, 1
+
+    def __init__(self, value=None):
+        self.values = {} if value is None else {"TwitchDropsMinerDesktop": value}
+        self.writes = 0
+
+    def _key(self, *_args):
+        registry = self
+
+        class Key:
+            def __enter__(self):
+                return registry
+
+            def __exit__(self, *_exc):
+                return False
+        return Key()
+
+    CreateKeyEx = OpenKey = _key
+
+    def QueryValueEx(self, registry, name):
+        if name not in self.values:
+            raise FileNotFoundError(name)
+        return self.values[name], self.REG_SZ
+
+    def SetValueEx(self, registry, name, _reserved, _kind, value):
+        self.values[name] = value
+        self.writes += 1
+
+    def DeleteValue(self, registry, name):
+        del self.values[name]
+
+
+@pytest.mark.parametrize(("stored", "changed"), [
+    (None, True),  # Entry missing although launch with PC is on: restore it.
+    ('"C:\\\\Old folder\\\\Twitch Drops Miner.exe" --start-in-tray', True),  # EXE moved or updated elsewhere.
+    ("current", False),  # Already correct: no registry write.
+])
+def test_launch_with_pc_follows_the_running_executable(monkeypatch, tmp_path, stored, changed):
+    executable = tmp_path / "New folder" / "Twitch Drops Miner.exe"
+    executable.parent.mkdir()
+    executable.write_bytes(b"")
+    expected = f'"{executable.resolve()}" --start-in-tray'
+    registry = FakeRegistry(expected if stored == "current" else stored)
+    monkeypatch.setitem(sys.modules, "winreg", registry)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    assert StartupRegistration.repair(True, executable) is changed
+    assert registry.values["TwitchDropsMinerDesktop"] == expected
+    assert registry.writes == int(changed)
+
+
+def test_launch_with_pc_repair_never_acts_when_off_or_outside_the_exe(monkeypatch, tmp_path):
+    registry = FakeRegistry('"C:\\\\Old\\\\Twitch Drops Miner.exe" --start-in-tray')
+    monkeypatch.setitem(sys.modules, "winreg", registry)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    assert not StartupRegistration.repair(False, tmp_path / "x.exe")  # Option off: never re-add.
+    monkeypatch.setattr(sys, "frozen", False)
+    assert not StartupRegistration.repair(True, tmp_path / "x.exe")  # Running from source.
+    assert registry.writes == 0

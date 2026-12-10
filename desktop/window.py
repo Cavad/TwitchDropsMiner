@@ -835,7 +835,7 @@ class MainWindow(QMainWindow):
             ("automatic_queue", "Prioritize campaigns nearing expiry"),
             ("notifications", "Notify on claims and session issues"),
             ("close_to_tray", "Minimize and Close to tray"),
-            ("start_at_login", "Launch when I sign into Windows"),
+            ("start_at_login", "Launch with PC (start in the tray when I sign into Windows)"),
         ):
             checkbox = QCheckBox(text)
             checkbox.setChecked(self.preferences.values[key])
