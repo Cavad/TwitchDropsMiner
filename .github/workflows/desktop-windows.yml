@@ -131,6 +131,11 @@ jobs:
               $process.Kill($true)
               throw 'Packaged smoke check did not exit'
             }
+            $stall = [System.IO.Path]::ChangeExtension($report, '.stall.txt')
+            if ((Test-Path -LiteralPath $stall) -and (Get-Item -LiteralPath $stall).Length -gt 0) {
+              Write-Host '::warning::The smoke check stalled; thread stacks follow.'
+              Get-Content -LiteralPath $stall | Write-Host
+            }
             $leftover = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -in @('chrome.exe', 'QtWebEngineProcess.exe') -and $_.ParentProcessId -eq $process.Id })
             foreach ($child in Get-CimInstance Win32_Process | Where-Object { $_.Name -in @('chrome.exe', 'QtWebEngineProcess.exe') -and $_.CommandLine -like '*tdm-*' }) { $leftover += $child }
             foreach ($child in $leftover | Sort-Object ProcessId -Unique) {

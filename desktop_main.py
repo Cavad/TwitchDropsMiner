@@ -58,8 +58,15 @@ def main() -> int:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115 - process-lifetime stream
 
     if (len(sys.argv) == 3 or len(sys.argv) == 4 and sys.argv[3] == "--ci") and sys.argv[1] == "--verify-build":
+        import faulthandler
+        from pathlib import Path
+
         from desktop.verify import run
 
+        if getattr(sys, "frozen", False):
+            # A stalled EXE check dumps every thread's stack next to its report, then exits.
+            stall = open(Path(sys.argv[2]).with_suffix(".stall.txt"), "w", encoding="utf-8")  # noqa: SIM115
+            faulthandler.dump_traceback_later(100, exit=True, file=stall)
         return finish_process(run(sys.argv[2], interactive=len(sys.argv) == 3))
 
     from PySide6.QtCore import QLockFile, QTimer

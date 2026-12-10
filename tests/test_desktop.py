@@ -67,10 +67,13 @@ def test_packaged_verification_ends_the_exe_once_the_report_is_written(monkeypat
     monkeypatch.setattr(sys, "argv", ["desktop_main.py", "--verify-build", str(tmp_path / "r.json"), "--ci"])
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(verify, "run", Mock(return_value=1))
-    exits = []
+    exits, stalls = [], []
     monkeypatch.setattr(desktop_main.os, "_exit", exits.append)
+    monkeypatch.setattr(desktop_main.sys, "platform", "linux")
+    monkeypatch.setattr("faulthandler.dump_traceback_later", lambda *args, **kwargs: stalls.append(kwargs))
     desktop_main.main()
     assert exits == [1]  # The check's own result, without waiting for Qt teardown.
+    assert stalls and stalls[0]["exit"] and (tmp_path / "r.stall.txt").exists()
 
 
 def test_finish_process_exits_only_the_packaged_exe(monkeypatch):
