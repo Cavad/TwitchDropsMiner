@@ -85,6 +85,22 @@ def test_finish_process_exits_only_the_packaged_exe(monkeypatch):
     assert exits == [0]  # The EXE ends at once, after its work is saved.
 
 
+def test_finish_process_terminates_the_windows_exe_without_dll_unload(monkeypatch):
+    import ctypes
+
+    import desktop_main
+
+    terminated, exits = [], []
+    kernel32 = SimpleNamespace(GetCurrentProcess=lambda: "self",
+                               TerminateProcess=lambda handle, code: terminated.append((handle, code)))
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=kernel32), raising=False)
+    monkeypatch.setattr(desktop_main.os, "_exit", exits.append)
+    monkeypatch.setattr(desktop_main.sys, "platform", "win32")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    desktop_main.finish_process(3)
+    assert terminated == [("self", 3)] and exits == [3]  # _exit only if terminate returned.
+
+
 @pytest.fixture(scope="module")
 def app():
     return QApplication.instance() or QApplication([])

@@ -39,6 +39,13 @@ def finish_process(result: int) -> int:
         for stream in (sys.stdout, sys.stderr):
             if stream is not None:
                 stream.flush()
+        if sys.platform == "win32":
+            # os._exit still runs ExitProcess, whose DLL-unload step can hang inside the
+            # browser engine; TerminateProcess ends this process without that step.
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            kernel32.TerminateProcess(kernel32.GetCurrentProcess(), result & 0xFFFFFFFF)
         os._exit(result)
     return result
 
