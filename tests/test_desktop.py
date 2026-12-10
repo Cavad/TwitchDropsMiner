@@ -948,6 +948,62 @@ def test_sign_in_opens_by_itself_only_when_needed(window, app):
     assert len(FakeSignInDialog.opened) == 2
 
 
+def test_signing_out_does_not_pop_the_sign_in_window_back_up(window, app):
+    widget, engine = window
+    for _ in range(3):
+        app.processEvents()
+    widget.signin_dialog.reject()
+    connected = snapshot()
+    connected.update(logged_in=True, connection={"phase": "ready"})
+    engine.snapshot.emit(connected)
+    widget._logout()
+    assert engine.commands[-1] == ("logout", None)
+    engine.snapshot.emit(connected)  # A snapshot from before the logout landed.
+    engine.snapshot.emit(signed_out())
+    app.processEvents()
+    assert len(FakeSignInDialog.opened) == 1  # Only the button signs in again.
+    assert widget.connect_button.isEnabled()
+    # A later lost session (not a sign-out) asks again.
+    engine.snapshot.emit(connected)
+    engine.snapshot.emit(signed_out())
+    app.processEvents()
+    assert len(FakeSignInDialog.opened) == 2
+
+
+def test_sign_in_window_closes_when_the_saved_session_connects(window, app):
+    widget, engine = window
+    for _ in range(3):
+        app.processEvents()
+    dialog = widget.signin_dialog
+    connected = snapshot()
+    connected.update(logged_in=True, connection={"phase": "ready"})
+    engine.snapshot.emit(connected)
+    app.processEvents()
+    assert widget.signin_dialog is None and not dialog.isVisible()
+    assert not widget.signin_declined and not any(c[0] == "login" for c in engine.commands)
+    assert "cancelled" not in widget.login_hint.text()
+
+
+def test_in_app_browser_that_cannot_start_does_not_retry_in_a_loop(window, app, monkeypatch):
+    widget, engine = window
+    for _ in range(3):
+        app.processEvents()
+    widget.signin_dialog.reject()
+    widget.signin_declined = False
+    calls = []
+
+    def broken(parent=None):
+        calls.append(parent)
+        raise RuntimeError("no GPU")
+
+    monkeypatch.setattr("desktop.webengine.SignInDialog", broken)
+    for _ in range(4):
+        engine.snapshot.emit(signed_out())
+        app.processEvents()
+    assert len(calls) == 1 and widget.signin_dialog is None and widget.signin_declined
+    assert widget.connect_button.isEnabled() and "could not start" in widget.banner_text.text()
+
+
 def test_failed_sign_in_waits_for_the_user_to_retry(window, app):
     widget, engine = window
     start_sign_in(widget, app)

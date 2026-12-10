@@ -252,3 +252,57 @@ def test_sign_in_dialog_cancel_returns_no_token_and_releases_everything(app):
     # Everything is released, and the private profile (with its cookies) after its page.
     assert set(released) == {"dialog", "page", "profile"}
     assert released.index("page") < released.index("profile")
+
+
+def test_unexpected_page_data_ends_the_run_instead_of_hanging(app, fake_twitch, monkeypatch):
+    runner = runner_for(fake_twitch)
+
+    def broken(*_args, **_kwargs):
+        raise KeyError("unexpected")
+
+    monkeypatch.setattr("desktop.webengine.SDKAcquisition.complete", broken)
+    with pytest.raises(SessionError) as raised:
+        run_issuer(app, lambda: InAppIssuer(runner, timeout=30).bootstrap(TOKEN),
+                   on_started=CookieServer(runner).set_cookie, limit=20)
+    assert raised.value.code == "BROWSER_PROTOCOL"
+
+
+def test_closed_sign_in_dialog_ignores_a_late_auth_cookie(app):
+    dialog = SignInDialog(url="data:text/html,<p>Fake Twitch login</p>")
+    closed = []
+    dialog.finished.connect(lambda result: closed.append(result))
+    dialog.show()
+    store = dialog.profile.cookieStore()
+    dialog.reject()
+    # Twitch often sets auth-token again after a redirect; a cancelled dialog stays cancelled.
+    dialog._cookie_added(twitch_cookie("auth-token", TOKEN))
+    store.setCookie(twitch_cookie("auth-token", TOKEN), QUrl("https://www.twitch.tv/"))
+    wait(app, lambda: False, limit=1)
+    assert closed == [SignInDialog.DialogCode.Rejected] and dialog.token == ""
+
+
+def test_accepted_sign_in_dialog_finishes_once(app):
+    dialog = SignInDialog(url="data:text/html,<p>Fake Twitch login</p>")
+    closed = []
+    dialog.finished.connect(lambda result: closed.append(result))
+    dialog.show()
+    dialog._cookie_added(twitch_cookie("auth-token", TOKEN))
+    dialog.reject()  # Cancel lands before the queued accept runs.
+    wait(app, lambda: False, limit=1)
+    assert closed == [SignInDialog.DialogCode.Rejected]
+
+
+def test_in_app_issuer_records_outcomes_without_secrets(app, fake_twitch, tmp_path):
+    from src.diagnostics import Diagnostics
+
+    diagnostics = Diagnostics(tmp_path)
+    runner = runner_for(fake_twitch)
+    issuer = InAppIssuer(runner, timeout=30, diagnostics=diagnostics)
+    run_issuer(app, lambda: issuer.bootstrap(TOKEN), on_started=CookieServer(runner).set_cookie)
+    runner.last_run = None
+    with pytest.raises(SessionError):
+        run_issuer(app, lambda: issuer.bootstrap(TOKEN))  # No SDK cookie this time.
+    samples = diagnostics.apis["twitch_integrity"]["samples"]
+    assert [sample["status"] for sample in samples] == [200, None]
+    text = repr(diagnostics.apis)
+    assert TOKEN not in text and "proof-1" not in text and "kasada-cookie" not in text

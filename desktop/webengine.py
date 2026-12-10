@@ -271,7 +271,7 @@ class _IntegrityRun(QObject):
         if self.job.done:
             return
         if not value:
-            QTimer.singleShot(IntegrityRunner.POLL_MS, self._poll)
+            QTimer.singleShot(IntegrityRunner.POLL_MS, self, self._poll)
             return
         try:
             self.data = SDKAcquisition.proof(json.loads(value))
@@ -299,9 +299,13 @@ class _IntegrityRun(QObject):
         except SessionError as error:
             # Cookie notifications arrive asynchronously; give them a moment.
             if error.code == "SDK_COOKIE" and time.monotonic() - self.started < IntegrityRunner.COOKIE_WAIT_S:
-                QTimer.singleShot(IntegrityRunner.POLL_MS, self._collect)
+                QTimer.singleShot(IntegrityRunner.POLL_MS, self, self._collect)
                 return
             self._finish(error)
+            return
+        except Exception:
+            # Unexpected page data must end the run, not escape into Qt and hang it.
+            self._fail("BROWSER_PROTOCOL")
             return
         self._finish(seed)
 
@@ -313,9 +317,13 @@ class _IntegrityRun(QObject):
             return
         self.job.done = True
         self.timer.stop()
-        if not self.job.cancelled:
-            self.job.deliver(result)
-        self._dispose()
+        try:
+            if not self.job.cancelled:
+                self.job.deliver(result)
+        except RuntimeError:
+            pass  # The engine's loop already closed; nobody is waiting any more.
+        finally:
+            self._dispose()
 
     def _dispose(self) -> None:
         # Release the view, which owns the page; the profile goes only after the page
@@ -333,8 +341,12 @@ class InAppIssuer:
 
     headless_fallback = False
 
-    def __init__(self, runner: IntegrityRunner, *, timeout: float = 120, clock: Callable[[], float] = time.time):
+    # Just above the SDK script's own 90 s deadline, so a stuck page cannot eat the
+    # sign-in budget before the Chrome fallback gets its turn.
+    def __init__(self, runner: IntegrityRunner, *, timeout: float = 95, clock: Callable[[], float] = time.time,
+                 diagnostics: Any = None):
         self.runner, self.timeout, self.clock = runner, timeout, clock
+        self.diagnostics = diagnostics  # Recorded here, on the engine thread, like Chrome's path.
 
     async def issue(self, seed: ServerSeed, *, initial: bool = False) -> ServerSeed:
         seed.cookie.require_fresh(self.clock())
@@ -359,12 +371,23 @@ class InAppIssuer:
             async with asyncio.timeout(self.timeout + 10):  # type: ignore[attr-defined]
                 result = await future
         except TimeoutError:
-            raise SessionError("SDK_TIMEOUT", stage="renewal_issuance", reason="in_app_browser") from None
+            result = SessionError("SDK_TIMEOUT", stage="renewal_issuance", reason="in_app_browser")
         finally:
             job.cancelled = True  # The GUI side stops and cleans up if still running.
+        self._record(result)
         if isinstance(result, SessionError):
             raise result
         return result
+
+    def _record(self, result: ServerSeed | SessionError) -> None:
+        # Outcome metadata only: never the proof, token or cookie.
+        if self.diagnostics is None:
+            return
+        if isinstance(result, SessionError):
+            self.diagnostics.record("twitch_integrity", {"error": result.code},
+                                    outcome="timeout" if result.code == "SDK_TIMEOUT" else "response")
+        else:
+            self.diagnostics.record("twitch_integrity", status=200)
 
 
 class SignInDialog(QDialog):
@@ -420,22 +443,25 @@ class SignInDialog(QDialog):
 
     def _cookie_added(self, cookie: QNetworkCookie) -> None:
         data = InAppBrowser.cookie_dict(cookie)
-        if (self.token or data["name"] != self.TOKEN_COOKIE or data["domain"] not in self.TWITCH_DOMAINS
+        if (self.released or self.token or data["name"] != self.TOKEN_COOKIE or data["domain"] not in self.TWITCH_DOMAINS
                 or not data["secure"] or not data["value"]):
             return
         self.token = data["value"]
         self.status.setText("Signed in. Verifying your account…")
-        QTimer.singleShot(0, self.accept)
+        QTimer.singleShot(0, self, self.accept)  # Dropped if the dialog is gone first.
 
     def done(self, result: int) -> None:
-        # Release the page before its profile, whatever way the dialog closes.
-        if not self.released:
-            self.released = True
-            # The dialog, its view and page go together at the next event-loop pass and
-            # the private profile (with Twitch's cookies) right after the page. Keeping
-            # the wrappers until then stops garbage collection deleting them mid-teardown.
-            _Retained.until_destroyed(self, self.view, self.page, self.profile)
-            self.page.destroyed.connect(self.profile.deleteLater)
-            self.view.hide()
-            self.deleteLater()
+        # Release the page before its profile, whatever way the dialog closes. A dialog
+        # closes once: a late cookie or queued accept cannot reopen or re-finish it.
+        if self.released:
+            return
+        self.released = True
+        self.profile.cookieStore().cookieAdded.disconnect(self._cookie_added)
+        # The dialog, its view and page go together at the next event-loop pass and
+        # the private profile (with Twitch's cookies) right after the page. Keeping
+        # the wrappers until then stops garbage collection deleting them mid-teardown.
+        _Retained.until_destroyed(self, self.view, self.page, self.profile)
+        self.page.destroyed.connect(self.profile.deleteLater)
+        self.view.hide()
+        self.deleteLater()
         super().done(result)

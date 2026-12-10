@@ -384,3 +384,18 @@ async def test_malformed_batch_row_is_a_stable_error(tmp_path):
     session._transport.request.side_effect = [[None]]
     with pytest.raises(SessionError, match="RESPONSE"):
         await session.gql([{"operationName": "Inventory"}])
+
+
+@pytest.mark.asyncio
+async def test_restoring_is_reported_until_the_saved_session_is_checked(tmp_path):
+    clock = [1000]
+    fresh = imported(tmp_path, clock)
+    assert not fresh.restoring  # Nothing saved: someone has to sign in.
+    await fresh.install(bundle_data())
+    assert not fresh.restoring  # Installed and validated.
+    restarted = imported(tmp_path, clock)
+    assert restarted.restoring  # Saved on disk, not checked yet: no sign-in prompt.
+    await restarted.authenticate(login())
+    assert not restarted.restoring
+    clock[0] += 7200
+    assert not imported(tmp_path, clock).restoring  # Expired: sign-in is needed.

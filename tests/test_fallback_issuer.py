@@ -46,22 +46,53 @@ async def test_account_or_state_errors_do_not_try_another_browser(code):
 
 
 @pytest.mark.asyncio
-async def test_last_failure_is_reported_when_every_issuer_fails():
-    chain = FallbackIssuer([issuer(error=SessionError("SDK_TIMEOUT")), issuer(error=SessionError("BROWSER_START"))])
+async def test_last_real_failure_is_reported_when_every_issuer_fails():
+    chain = FallbackIssuer([issuer(error=SessionError("SDK_TIMEOUT")), issuer(error=SessionError("SDK_COOKIE"))])
     with pytest.raises(SessionError) as raised:
         await chain.issue("seed")
-    assert raised.value.code == "BROWSER_START"
+    assert raised.value.code == "SDK_COOKIE"
 
 
 @pytest.mark.asyncio
-async def test_rejected_proof_disables_that_issuer_but_never_the_last_one():
+@pytest.mark.parametrize("unavailable", sorted(FallbackIssuer.UNAVAILABLE_CODES))
+async def test_a_missing_fallback_browser_never_hides_the_real_failure(unavailable):
+    # In-app timed out (retryable); Chrome is simply not installed. Report the timeout.
+    chain = FallbackIssuer([issuer(error=SessionError("SDK_TIMEOUT")), issuer(error=SessionError(unavailable))])
+    with pytest.raises(SessionError) as raised:
+        await chain.issue("seed")
+    assert raised.value.code == "SDK_TIMEOUT"
+
+
+@pytest.mark.asyncio
+async def test_rejected_proof_moves_that_issuer_back_but_keeps_it():
     first, second = issuer("seed-a"), issuer("seed-b")
     chain = FallbackIssuer([first, second])
     await chain.issue("seed")
-    chain.proof_rejected()  # Twitch refused the in-app proof.
+    chain.proof_rejected()  # Twitch refused the in-app proof: start with Chrome next.
     assert await chain.issue("seed") == "seed-b"
-    chain.proof_rejected()  # The final remaining issuer stays available.
+    first.issue.assert_awaited_once()
+    chain.proof_rejected()  # Chrome refused too: back to in-app first.
+    assert await chain.issue("seed") == "seed-a"
+
+
+@pytest.mark.asyncio
+async def test_rejected_in_app_issuer_still_works_when_chrome_is_missing():
+    in_app, chrome = issuer("seed-a"), issuer(error=SessionError("BROWSER_START"))
+    chain = FallbackIssuer([in_app, chrome])
+    await chain.issue("seed")
+    chain.proof_rejected()
+    for _ in range(3):  # Never stuck on the browser that is not installed.
+        assert await chain.issue("seed") == "seed-a"
+    assert chain.order == [0, 1]  # The missing browser moved back behind the working one.
+
+
+@pytest.mark.asyncio
+async def test_failing_issuer_is_tried_after_the_working_one_next_time():
+    first, second = issuer(error=SessionError("SDK_TIMEOUT")), issuer("seed-b")
+    chain = FallbackIssuer([first, second])
     assert await chain.issue("seed") == "seed-b"
+    assert await chain.issue("seed") == "seed-b"
+    first.issue.assert_awaited_once()  # The slow path is not paid on every renewal.
 
 
 def test_requires_an_issuer():

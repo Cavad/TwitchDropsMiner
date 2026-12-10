@@ -518,8 +518,10 @@ class SDKIssuer:
 class FallbackIssuer:
     """Try integrity issuers in order, e.g. an in-app browser first and Chrome second.
 
-    An issuer whose attempt fails, or whose proof Twitch later rejects, is skipped for the
-    rest of the run so renewal does not keep paying for a path that does not work.
+    No issuer is ever dropped: one whose proof Twitch rejects, or that cannot produce a
+    proof, moves to the back of the order so the next attempt starts with another one,
+    but it is still tried when the others fail. A later issuer that is merely not
+    available (e.g. Chrome is not installed) never hides the earlier, real failure.
     """
 
     # Failures that say "this browser could not produce a proof", not "this account is wrong".
@@ -527,12 +529,14 @@ class FallbackIssuer:
         "SDK_ISSUANCE", "SDK_TIMEOUT", "SDK_COOKIE", "SDK_PAGE", "BROWSER_PROTOCOL",
         "BROWSER_START", "BROWSER_FAILED", "BROWSER_UNAVAILABLE", "HELPER_CHROMIUM_MISSING",
     })
+    # Failures that only mean "this issuer is not installed or cannot start here".
+    UNAVAILABLE_CODES = frozenset({"BROWSER_START", "BROWSER_UNAVAILABLE", "HELPER_CHROMIUM_MISSING"})
 
     def __init__(self, issuers: list[Any]):
         if not issuers:
             raise ValueError("At least one issuer is required")
         self.issuers = list(issuers)
-        self.disabled: set[int] = set()
+        self.order = list(range(len(self.issuers)))
         self.last: int | None = None
 
     @property
@@ -541,24 +545,28 @@ class FallbackIssuer:
             return False
         return getattr(self.issuers[self.last], "headless_fallback", False)
 
+    def _demote(self, index: int) -> None:
+        self.order.remove(index)
+        self.order.append(index)
+
     def proof_rejected(self) -> None:
-        """Twitch refused the last issued proof: prefer the next issuer from now on."""
-        if self.last is not None and len(self.disabled) + 1 < len(self.issuers):
-            self.disabled.add(self.last)
+        """Twitch refused the last issued proof: start with another issuer next time."""
+        if self.last is not None:
+            self._demote(self.last)
 
     async def _attempt(self, action: Callable[[Any], Any]) -> ServerSeed:
         failure: SessionError | None = None
-        for index, issuer in enumerate(self.issuers):
-            if index in self.disabled:
-                continue
+        for position, index in enumerate(list(self.order)):
             self.last = index
             try:
-                return await action(issuer)
+                return await action(self.issuers[index])
             except SessionError as error:
                 if error.code not in self.FALLBACK_CODES:
                     raise
-                failure = error
-                if index + 1 < len(self.issuers):
+                self._demote(index)
+                if failure is None or error.code not in self.UNAVAILABLE_CODES:
+                    failure = error
+                if position + 1 < len(self.order):
                     logging.getLogger(__name__).warning(
                         "Integrity issuer %d failed (%s); trying the next one", index, error.code)
         assert failure is not None

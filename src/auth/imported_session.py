@@ -314,6 +314,12 @@ class ImportedSession:
             self._revision += 1
             self._updated.set()
 
+    @property
+    def restoring(self) -> bool:
+        """A saved session is still being checked; nobody needs to sign in yet."""
+        return (self._bundle is not None and self._bundle.expires_at > self._clock()
+                and self._identity is None and not self._rejected)
+
     def seed(self) -> ServerSeed | None:
         """Internal renewal input; never include it in dashboard status."""
         if self._bundle is None or self._sdk_cookie is None:

@@ -511,8 +511,12 @@ progress to an ignored drop while the miner intentionally targets another reward
   ask. `InAppIssuer` runs the SDK integrity script on a hidden page at the Twitch
   origin (GUI thread, settled across threads with `call_soon_threadsafe`) and reuses
   `SDKAcquisition.proof()/complete()`; `FallbackIssuer` falls back to the owned-Chrome
-  issuer only on browser/SDK failure codes, and `proof_rejected()` disables the last
-  issuer used, never the final one. Keep fresh issuance, identity/catalog validation,
+  issuer only on browser/SDK failure codes. A failing or rejected issuer moves to the
+  back of the order but is never dropped, and an unavailable later browser (Chrome not
+  installed) never replaces the earlier, real error code. The in-app path records only
+  outcome metadata in diagnostics. Sign-out does not reopen the window automatically,
+  a restoring saved session reports `recovering`, and a session that connects while the
+  window is open closes it. Keep fresh issuance, identity/catalog validation,
   atomic installation and the rule that a rejected issued proof is not a connection.
   Call `desktop.qt_setup.prepare_application()` before `QApplication` and before
   importing miner modules (storage paths). Parentless WebEngine objects must outlive

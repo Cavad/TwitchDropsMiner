@@ -69,7 +69,8 @@ class MinerEngine(QThread):
         from src.auth.server_renewal import FallbackIssuer
 
         controller = self.client.session_controller
-        controller.issuer = FallbackIssuer([InAppIssuer(self.integrity_runner), controller.issuer])
+        in_app = InAppIssuer(self.integrity_runner, diagnostics=getattr(controller.issuer, "diagnostics", None))
+        controller.issuer = FallbackIssuer([in_app, controller.issuer])
 
     def _set_connection(self, phase, message, diagnostic=None, attempt=0):
         self.connection = {"phase": phase, "message": message, "attempt": attempt,
@@ -198,7 +199,8 @@ class MinerEngine(QThread):
                           and getattr(getattr(self.client, "_state", None), "name", "") != "INVENTORY_FETCH")
                 self.connection = {"phase": "ready" if loaded else "loading", "code": "",
                                    "message": "Connected. Eligible campaigns are up to date." if loaded else "Connected. Loading campaign data…"}
-            elif self.client.session_controller.session.seed() is not None:
+            elif (self.client.session_controller.session.seed() is not None
+                  or getattr(self.client.session_controller.session, "restoring", False)):
                 self.connection = {"phase": "recovering", "code": "", "message": "Restoring the saved session…"}
             else:
                 self.connection = {"phase": "signed_out", "code": "", "message": "Sign in to connect Twitch."}

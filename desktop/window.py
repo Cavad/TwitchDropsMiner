@@ -201,6 +201,7 @@ class MainWindow(QMainWindow):
         # In-app sign-in: opened only when there is no usable session (see _sign_in_if_needed).
         self.signin_dialog = None
         self.signin_declined = False
+        self.logout_requested = False
         # Runs hidden in-app integrity pages for the engine; Qt WebEngine lives on this thread.
         # Imported here: the sign-in module loads miner code, which must wait for startup.
         from desktop.webengine import IntegrityRunner
@@ -1295,8 +1296,12 @@ class MainWindow(QMainWindow):
         connection = data.get("connection") or {"phase": "ready" if data.get("logged_in") else "signed_out"}
         phase = connection.get("phase")
         if data.get("logged_in") or phase == "ready":
-            self.signin_declined = False  # Ask again the next time a session is lost.
+            if not self.logout_requested:
+                self.signin_declined = False  # Ask again the next time a session is lost.
+            if self.signin_dialog is not None and not self.login_busy:
+                self.signin_dialog.reject()  # A saved session connected meanwhile.
             return
+        self.logout_requested = False  # Sign-out finished; it stays a deliberate choice.
         needed = phase == "signed_out" or (phase == "attention" and not connection.get("can_recover", False))
         if (needed and self.engine_ready and not self.closing and not self.login_busy
                 and self.signin_dialog is None and not self.signin_declined):
@@ -1313,9 +1318,20 @@ class MainWindow(QMainWindow):
         self.connect_button.setEnabled(False)
         self.connect_button.setText("Signing in…")
         self.login_hint.setText("Sign in with your Twitch account in the sign-in window. Captcha and two-step verification appear there too.")
-        from desktop.webengine import SignInDialog
+        try:
+            from desktop.webengine import SignInDialog
 
-        dialog = SignInDialog(self)
+            dialog = SignInDialog(self)
+        except Exception as error:
+            # No retry loop when the in-app browser cannot start (graphics driver, runtime).
+            logging.getLogger("TwitchDrops.desktop").warning(
+                "The in-app sign-in window could not start (%s)", type(error).__name__)
+            self.signin_declined = True
+            self.connect_button.setEnabled(True)
+            self.connect_button.setText("Sign in to Twitch  →")
+            self.login_hint.setText("The sign-in window could not start. Update your graphics driver, then select Sign in to Twitch again.")
+            self.show_notice("The sign-in window could not start. Update your graphics driver and try again.", persistent=True)
+            return
         dialog.finished.connect(lambda result, d=dialog: self._signin_closed(d, result))
         self.signin_dialog = dialog
         dialog.open()
@@ -1324,6 +1340,8 @@ class MainWindow(QMainWindow):
         self.signin_dialog = None
         token, dialog.token = dialog.token, ""  # Keep the token only as long as needed.
         dialog.deleteLater()
+        if self.data.get("logged_in") and result != QDialog.DialogCode.Accepted:
+            return  # Closed because the saved session connected; nothing was cancelled.
         if result == QDialog.DialogCode.Accepted and token and not self.closing:
             self.login_busy = True
             self.login_cancelling = False
@@ -1405,6 +1423,8 @@ class MainWindow(QMainWindow):
         self.engine.submit("pause", not self.data.get("pause", {}).get("paused", False))
 
     def _logout(self):
+        # Signing out is deliberate: do not pop the sign-in window straight back up.
+        self.signin_declined = self.logout_requested = True
         self.engine.submit("logout")
 
     def _export_history(self):
