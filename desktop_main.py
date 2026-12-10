@@ -64,9 +64,9 @@ def main() -> int:
         from desktop.verify import run
 
         if getattr(sys, "frozen", False):
-            # A stalled EXE check dumps every thread's stack next to its report, then exits.
+            # A stalled EXE check dumps every thread's stack next to its report.
             stall = open(Path(sys.argv[2]).with_suffix(".stall.txt"), "w", encoding="utf-8")  # noqa: SIM115
-            faulthandler.dump_traceback_later(100, exit=True, file=stall)
+            faulthandler.dump_traceback_later(60, exit=False, file=stall)
         return finish_process(run(sys.argv[2], interactive=len(sys.argv) == 3))
 
     from PySide6.QtCore import QLockFile, QTimer

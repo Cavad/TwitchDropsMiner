@@ -124,18 +124,22 @@ jobs:
             Remove-Item Env:VIRTUAL_ENV -ErrorAction SilentlyContinue
             # Wait for the app itself: Start-Process -Wait also waits for every descendant.
             $process = Start-Process -FilePath $exe -ArgumentList @('--verify-build', ('"' + $report + '"'), '--ci') -WorkingDirectory $temporary -WindowStyle Hidden -PassThru
-            if (-not $process.WaitForExit(180000)) {
+            $exited = $process.WaitForExit(180000)
+            $stall = [System.IO.Path]::ChangeExtension($report, '.stall.txt')
+            if ((Test-Path -LiteralPath $stall) -and (Get-Item -LiteralPath $stall).Length -gt 0) {
+              Write-Host '::warning::The smoke check stalled; thread stacks follow.'
+              Get-Content -LiteralPath $stall | Write-Host
+              New-Item -ItemType Directory -Force -Path dist | Out-Null
+              Copy-Item -LiteralPath $stall -Destination dist/build-verification.stall.txt
+            }
+            if (-not $exited) {
               # Show what is still running before stopping it, to diagnose the stall.
               Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -eq $process.Id -or $_.ParentProcessId -eq $process.Id -or $_.Name -in @('chrome.exe', 'QtWebEngineProcess.exe') } |
                 ForEach-Object { Write-Host "Still running: $($_.Name) pid $($_.ProcessId) parent $($_.ParentProcessId)" }
               $process.Kill($true)
               throw 'Packaged smoke check did not exit'
             }
-            $stall = [System.IO.Path]::ChangeExtension($report, '.stall.txt')
-            if ((Test-Path -LiteralPath $stall) -and (Get-Item -LiteralPath $stall).Length -gt 0) {
-              Write-Host '::warning::The smoke check stalled; thread stacks follow.'
-              Get-Content -LiteralPath $stall | Write-Host
-            }
+
             $leftover = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -in @('chrome.exe', 'QtWebEngineProcess.exe') -and $_.ParentProcessId -eq $process.Id })
             foreach ($child in Get-CimInstance Win32_Process | Where-Object { $_.Name -in @('chrome.exe', 'QtWebEngineProcess.exe') -and $_.CommandLine -like '*tdm-*' }) { $leftover += $child }
             foreach ($child in $leftover | Sort-Object ProcessId -Unique) {
@@ -178,6 +182,7 @@ jobs:
           path: |
             desktop-tests.xml
             dist/build-verification.json
+            dist/build-verification.stall.txt
           if-no-files-found: warn
           archive: true
           retention-days: 14
