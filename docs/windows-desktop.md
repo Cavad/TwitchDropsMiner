@@ -13,7 +13,8 @@ The app signs in to Twitch inside its own window; no external browser is needed.
 1. When there is no usable saved session, the app opens a **Sign in to Twitch** window
    by itself. Otherwise it reuses and renews the saved session without asking.
 2. Sign in to Twitch in that window. Twitch verification steps, including captchas
-   and emailed codes, appear in the same window.
+   and emailed codes, appear in the same window. Prefer your Twitch username or email:
+   Google may refuse **Continue with Google** inside app windows.
 3. The window closes by itself once Twitch signs you in. The app then verifies the
    session and retrieves eligible campaigns. You do not need to visit the Twitch
    campaign page.
