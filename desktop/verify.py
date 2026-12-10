@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -87,7 +88,18 @@ def run(report_path: str, *, interactive: bool = True) -> int:
             # Chrome is only the renewal fallback now; check it when it is installed.
             executable = SessionController._browser_executable()
             if Path(executable).is_file() or shutil.which(executable):
-                asyncio.run(renewal_fallback_check())
+                from src.auth.session_bundle import SessionError
+
+                # Hosted runners occasionally fail a cold Chrome start; a real fault
+                # fails every attempt, and any other error fails at once.
+                for attempt in range(3):
+                    try:
+                        asyncio.run(renewal_fallback_check())
+                        break
+                    except SessionError as error:
+                        if error.code != "BROWSER_START" or attempt == 2:
+                            raise
+                        time.sleep(3)
                 report["checks"].append("renewal_fallback_browser_protocol_and_cleanup")
             else:
                 report["checks"].append("renewal_fallback_browser_not_installed")
